@@ -31,6 +31,7 @@ import {
   type VoteData,
   type FlagData,
   type FlagReason,
+  type DnaVersion,
 } from "~/lib/holochain";
 
 export default component$(() => {
@@ -43,7 +44,7 @@ export default component$(() => {
   const pollHashSig = useSignal<string>("");
   const poll = useSignal<Poll | null>(null);
   const pollAuthor = useSignal<string | null>(null);
-  const pollDnaVersion = useSignal<"1.0" | "1.1" | "1.2" | "1.3" | "1.4">("1.4");
+  const pollDnaVersion = useSignal<DnaVersion>("1.5");
   const votes = useSignal<VoteData[]>([]);
   const myAgent = useSignal<string | null>(null);
   // All agent keys belonging to this user (recognition only). See loadMyAgentSet.
@@ -80,10 +81,13 @@ export default component$(() => {
       return;
     }
     try {
-      const status = await invoke<{ agent_pub_key: string | null }>(
+      const status = await invoke<{ agent_pub_key: string | null; agent_pub_key_07?: string | null }>(
         "get_app_status",
       );
       myAgent.value = status.agent_pub_key;
+      // This install's own keys: the 0.7 line's differs when the 0.6 one
+      // was conductor-born.
+      const mine = new Set([status.agent_pub_key, status.agent_pub_key_07].filter((k): k is string => !!k));
       myAgentSet.value = await loadMyAgentSet(status.agent_pub_key);
 
       // Get the poll first so we know which DHT it lives on (dna_version).
@@ -98,12 +102,16 @@ export default component$(() => {
       poll.value = pollResult.poll;
       pollAuthor.value = pollResult.author;
       pollDnaVersion.value = pollResult.dna_version;
+      // An older hash opens its copy on the active network: everything
+      // after this is about that copy.
+      const thisPoll = pollResult.hash ?? pollHash;
+      pollHashSig.value = thisPoll;
 
-      // Fetch votes from the correct cell. Flags exist on v1.1 and v1.2.
+      // Fetch votes and flags from the poll's own cell (v1.0 has no flags).
       const [votesResult, flagsResult] = await Promise.all([
-        getPollVotes(pollHash, pollResult.dna_version),
-        (pollResult.dna_version === "1.1" || pollResult.dna_version === "1.2")
-          ? getPollFlags(pollHash).catch(() => [] as FlagData[])
+        getPollVotes(thisPoll, pollResult.dna_version),
+        pollResult.dna_version !== "1.0"
+          ? getPollFlags(thisPoll, pollResult.dna_version).catch(() => [] as FlagData[])
           : Promise.resolve([] as FlagData[]),
       ]);
 
@@ -120,10 +128,10 @@ export default component$(() => {
         // can only be read/written by it, and unflag can only remove this
         // agent's flag. So these stay bound to the current local agent, not the
         // wider set.
-        const myCurrentVote = votesResult.find((v) => v.author === myAgent.value);
+        const myCurrentVote = votesResult.find((v) => mine.has(v.author));
         myVoteHash.value = myCurrentVote?.vote.hash ?? null;
         myFlag.value = flagsResult.find(
-          (f) => f.author === myAgent.value,
+          (f) => mine.has(f.author),
         ) ?? null;
 
         // Load existing rationale if this agent voted (its own encrypted note).
@@ -184,8 +192,8 @@ export default component$(() => {
     flagging.value = true;
     showFlagPicker.value = false;
     try {
-      await flagPoll(pollHashSig.value, reason);
-      const updatedFlags = await getPollFlags(pollHashSig.value);
+      await flagPoll(pollHashSig.value, reason, pollDnaVersion.value ?? "");
+      const updatedFlags = await getPollFlags(pollHashSig.value, pollDnaVersion.value ?? "");
       flags.value = updatedFlags;
       myFlag.value = updatedFlags.find(
         (f) => f.author === myAgent.value,
@@ -202,7 +210,7 @@ export default component$(() => {
     flagError.value = null;
     flagging.value = true;
     try {
-      await removeFlag(myFlag.value.hash);
+      await removeFlag(myFlag.value.hash, pollDnaVersion.value ?? "");
       myFlag.value = null;
       flags.value = flags.value.filter(
         (f) => f.author !== myAgent.value,
@@ -231,7 +239,7 @@ export default component$(() => {
 
   if (loading.value) {
     return (
-      <div class="flex flex-col items-center justify-center py-16 gap-4">
+      <div class="flex flex-col items-center justify-center py-16 gap-4" data-testid="poll-loading">
         <div class="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
         <p class="text-gray-400">Loading poll...</p>
       </div>
@@ -240,7 +248,7 @@ export default component$(() => {
 
   if (error.value) {
     return (
-      <div class="max-w-md mx-auto mt-12">
+      <div class="max-w-md mx-auto mt-12" data-testid="poll-error">
         <div class="bg-red-900/20 border border-red-800/40 rounded-lg p-5">
           <div class="flex items-start gap-3">
             <svg class="w-5 h-5 text-red-400 mt-0.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width={2}>
@@ -277,7 +285,7 @@ export default component$(() => {
     <div class="max-w-2xl mx-auto">
       <div class="mb-6">
         <div class="flex items-start justify-between mb-2">
-          <h1 class="text-2xl font-bold">{p.title}</h1>
+          <h1 class="text-2xl font-bold" data-testid="poll-title">{p.title}</h1>
           <div class="flex items-center gap-2 shrink-0">
             {isPublic && (
               <span class="text-xs px-2 py-0.5 rounded bg-blue-900 text-blue-300">
@@ -298,7 +306,7 @@ export default component$(() => {
         {p.description && (
           <p class="text-gray-400 mb-3">{p.description}</p>
         )}
-        <div class="text-xs text-gray-500">
+        <div class="text-xs text-gray-500" data-testid="poll-counts">
           {totalVotes} vote{totalVotes !== 1 ? "s" : ""}
           {flags.value.length > 0 && (
             <span>
@@ -314,7 +322,7 @@ export default component$(() => {
           )}
         </div>
 
-        {/* Flag / unflag — only on v1.1 and v1.2 polls (v1.0 has no Flag entry type) */}
+        {/* Flag / unflag: every poll but v1.0 (no Flag entry type), on its own network */}
         {linked.value && myAgent.value && !myAgentSet.value.has(pollAuthor.value ?? "") && (pollDnaVersion.value !== "1.0") && (
           <div class="mt-3">
             {flagError.value && (
@@ -411,19 +419,19 @@ export default component$(() => {
       {/* Voting form */}
       {isOpen && !hasVoted.value && (
         linked.value ? (
-          <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 mb-6">
+          <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 mb-6" data-testid="poll-vote-form">
             <h2 class="text-sm font-medium text-gray-300 mb-3">
               Cast your vote
             </h2>
 
             {isPublic && (
               <div class="bg-blue-900/20 border border-blue-800/40 rounded-lg px-3 py-2 text-xs text-blue-300 mb-3">
-                This is a public poll — your display name will be shown alongside your vote.
+                This is a public poll: your display name is shown alongside your vote.
               </div>
             )}
 
             {voteError.value && (
-              <div class="bg-red-900/50 border border-red-700 text-red-300 px-3 py-2 rounded text-sm mb-3">
+              <div class="bg-red-900/50 border border-red-700 text-red-300 px-3 py-2 rounded text-sm mb-3" data-testid="poll-vote-error">
                 {voteError.value}
               </div>
             )}
@@ -441,6 +449,7 @@ export default component$(() => {
                   <input
                     type="radio"
                     name="vote"
+                    data-testid={`poll-option-${i}`}
                     checked={selectedOption.value === i}
                     onChange$={() => (selectedOption.value = i)}
                     class="accent-indigo-500"
@@ -452,6 +461,7 @@ export default component$(() => {
 
             <button
               type="button"
+              data-testid="poll-vote"
               onClick$={submitVote}
               disabled={selectedOption.value === null || voting.value}
               class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium px-4 py-2 rounded-full text-sm"
@@ -486,7 +496,7 @@ export default component$(() => {
 
       {hasVoted.value && (
         <div class="mb-6">
-          <div class="bg-green-900/20 border border-green-800 text-green-300 px-4 py-2 rounded-lg text-sm mb-3">
+          <div class="bg-green-900/20 border border-green-800 text-green-300 px-4 py-2 rounded-lg text-sm mb-3" data-testid="poll-voted">
             You have voted on this poll.
           </div>
 
@@ -530,7 +540,7 @@ export default component$(() => {
       )}
 
       {/* Results */}
-      <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 mb-6">
+      <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 mb-6" data-testid="poll-results">
         <h2 class="text-sm font-medium text-gray-300 mb-4">
           Results ({totalVotes} total)
         </h2>
@@ -555,7 +565,7 @@ export default component$(() => {
                 <div key={i}>
                   <div class="flex justify-between text-sm mb-1">
                     <span class="text-gray-200">{option}</span>
-                    <span class="text-gray-400">
+                    <span class="text-gray-400" data-testid={`poll-result-count-${i}`}>
                       {count} ({pct}%)
                     </span>
                   </div>

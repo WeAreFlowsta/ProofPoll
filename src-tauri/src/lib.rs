@@ -22,6 +22,7 @@
 //! The startup sequence and migration wiring are reusable as-is.
 
 mod commands;
+mod polls;
 mod conductor;
 mod crypto;
 mod dna;
@@ -30,7 +31,7 @@ mod instance_guard;
 mod device_seed;
 mod lair;
 pub mod migration;
-mod process_ext;
+mod names;
 mod seed_adopt;
 mod sidecar;
 
@@ -40,22 +41,115 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 mod profiles;
+// Carried records: the move to v1.5 builds and checks them.
+mod carried;
+mod carry_move;
+mod disconnect;
 mod vault_probe;
+mod link_token;
+mod webview_fix;
+#[cfg(test)]
+mod spawn_guard;
+mod kits;
+mod updater;
+#[cfg(feature = "harness")]
+mod harness;
+
+/// A debug build takes `PROOFPOLL_DATA_DIR`: a test instance's own data
+/// folder on every platform (the harness runs several on one machine). A
+/// release build never reads it.
+fn test_data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("PROOFPOLL_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    None
+}
+
+/// Where proofpoll.log is written: Tauri's log folder, except on macOS.
+/// There Finder shows a folder whose name ends in `.app` as an application,
+/// and Tauri names the log folder after the identifier (`com.proofpoll.app`):
+/// the logs showed as an app called "com.proofpoll" (0.6.0-beta.1,
+/// 2026-11-04). So they go to ~/Library/Logs/ProofPoll, the older ones moved
+/// there once. The identifier stays: it names the data folder too.
+/// Returns the target and, when the older logs were moved, a line saying so.
+fn log_target(app: &tauri::App) -> (tauri_plugin_log::TargetKind, Option<String>) {
+    let file_name = Some(names::LOG_FILE_NAME.to_string());
+    #[cfg(target_os = "macos")]
+    if let Some((old, new)) = app.path().app_log_dir().ok().and_then(|old| {
+        let new = old.parent()?.join(names::LOG_FOLDER_NAME);
+        Some((old, new))
+    }) {
+        let moved = (old.is_dir() && !new.exists()).then(|| match std::fs::rename(&old, &new) {
+            Ok(()) => format!("[log] the older logs moved from {:?} to {:?}", old, new),
+            Err(e) => format!("[log] the older logs stay in {:?}: {}", old, e),
+        });
+        return (tauri_plugin_log::TargetKind::Folder { path: new, file_name }, moved);
+    }
+    let _ = app;
+    (tauri_plugin_log::TargetKind::LogDir { file_name }, None)
+}
+
+static WEBVIEW_FIX: std::sync::OnceLock<webview_fix::Outcome> = std::sync::OnceLock::new();
+
+/// Whether the main window has had the focus since this launch.
+static WINDOW_HAD_FOCUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Show the main window, in front and with the focus, and say so in the log.
+fn bring_to_front(app: &tauri::AppHandle, when: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        let had_focus = WINDOW_HAD_FOCUS.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        log::info!("[window] brought to the front {when} (it had {} the focus since launch)", if had_focus { "had" } else { "not had" });
+    }
+}
 
 pub fn run() {
-    tauri::Builder::default()
+    // Started as the library's stop helper (`--hc-lines-interrupt <pid>`,
+    // Windows): raise Ctrl-C in that sidecar's console and exit, before
+    // anything of the app starts. Otherwise this notes that the executable
+    // can be that helper, and a conductor is asked to shut down before it
+    // is ended on Windows too.
+    flowsta_hc_lines::process::interrupt_helper_or_continue();
+    // Started as a sidecar's watcher (`--watch-sidecar <app pid> <sidecar
+    // pid>`, macOS): wait for either to end, stop the sidecar if ProofPoll
+    // went first, and exit, before anything of the app starts. Otherwise
+    // this turns the watchers on: on a Mac nothing else ends the conductor
+    // and the key store when the app is force-quit or crashes.
+    flowsta_hc_lines::sidecar_watcher::run_as_sidecar_watcher_if_asked();
+
+    // First, before anything starts a thread: on Linux with the NVIDIA driver
+    // loaded, WebKitGTK 2.52 segfaults on a page change when NVIDIA's EGL
+    // draws the window. The fix sets environment variables for the webview
+    // only (the sidecars never inherit them).
+    let _ = WEBVIEW_FIX.set(webview_fix::apply());
+    let builder = tauri::Builder::default();
+    // The embedded WebDriver the UI suite drives: the `e2e` feature only,
+    // never a release build (scripts/check-test-features.mjs).
+    #[cfg(feature = "e2e")]
+    let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
+    builder
         .plugin(tauri_plugin_shell::init())
+        .on_window_event(|_window, event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                WINDOW_HAD_FOCUS.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .expect("Failed to get app data directory");
+            let data_dir = match test_data_dir() {
+                Some(dir) => dir,
+                None => app.path().app_data_dir().expect("Failed to get app data directory"),
+            };
             std::fs::create_dir_all(&data_dir).expect("Failed to create data directory");
 
             // Log to file (and stdout in dev) at INFO level in both dev and
             // release builds. Release-build silence would make any startup
             // failure invisible to users (and to us); the cost of a small
             // rolling log file is worth the diagnosability.
+            let (log_file, log_moved) = log_target(app);
             app.handle().plugin(
                 tauri_plugin_log::Builder::default()
                     .level(log::LevelFilter::Info)
@@ -68,15 +162,16 @@ pub fn run() {
                     .max_file_size(2_000_000)
                     .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(2))
                     .targets([
-                        tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
-                            file_name: Some("proofpoll".to_string()),
-                        }),
+                        tauri_plugin_log::Target::new(log_file),
                         tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
                     ])
                     .build(),
             )?;
 
-            log::info!("ProofPoll starting up...");
+            log::info!("{} starting up (v{})", names::APP_NAME, env!("CARGO_PKG_VERSION"));
+            if let Some(moved) = log_moved {
+                log::info!("{}", moved);
+            }
             log::info!("Data dir: {:?}", data_dir);
 
             // Identity profiles: pick (or create) the profile for the Flowsta
@@ -93,25 +188,50 @@ pub fn run() {
                 log::warn!("[instance] {} orphaned sidecar(s) from an earlier launch stopped", reaped);
             }
 
-            let live_identity = tauri::async_runtime::block_on(commands::vault_live_identity())
-                .and_then(|(unlocked, key)| if unlocked { key } else { None });
-            let profile_root = profiles::select_profile_root(&data_dir, live_identity.as_deref());
+            let live = tauri::async_runtime::block_on(commands::vault_live_identity());
+            let live_identity = live.clone().and_then(|(unlocked, key)| if unlocked { key } else { None });
+            // "Open as this identity" asked for this start (read once).
+            let relaunched = vault_probe::take_relaunch_marker(&data_dir);
+            // The Vault is unlocked and names nobody: it holds an identity
+            // ProofPoll has never been connected under. Asked to open as
+            // that identity, ProofPoll opens a profile no identity is bound
+            // to (a new, empty one beside the others) with the sign-in. On
+            // any other start it stays on the profile in use and says so.
+            let unnamed = matches!(live, Some((true, None)));
+            let profile_root = if relaunched && unnamed {
+                log::info!("The Vault holds an identity this ProofPoll is not connected under: opening a profile for it");
+                profiles::select_unbound_profile_root(&data_dir)
+            } else {
+                profiles::select_profile_root(&data_dir, live_identity.as_deref())
+            };
             log::info!("Profile root: {:?}", profile_root);
+            if let Some(fix) = WEBVIEW_FIX.get() {
+                log::info!("[webview] {:?}", fix);
+            }
+
+            // The profile's link token, if it has one: from here on the
+            // Vault is asked as this profile's link.
+            link_token::open_profile(vault_probe::client(), &profile_root);
 
             let app_state = Arc::new(AppState::new_with_device_root(profile_root, data_dir.clone()));
-            let relaunched = vault_probe::take_relaunch_marker(&data_dir);
+            let after_update = vault_probe::take_raise_marker(&data_dir);
             app_state
                 .relaunched_into_identity
                 .store(relaunched, std::sync::atomic::Ordering::Relaxed);
             app.manage(app_state.clone());
-            if relaunched {
-                // app.restart() leaves focus with whatever was behind the
-                // old window (the Vault, mostly). Come back to the front now
-                // and again once the conductor is ready (below).
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+            #[cfg(feature = "harness")]
+            harness::spawn(app.handle().clone());
+            // The app's own updates: a first check after 90 s, then every
+            // few hours.
+            updater::spawn(app.handle().clone(), app_state.device_root.clone());
+            app_state.raise_when_ready.store(relaunched || after_update, std::sync::atomic::Ordering::Relaxed);
+            // app.restart() leaves focus with whatever was behind the old
+            // window (the Vault, mostly): come back to the front now and
+            // again once the conductor is ready (below). On a Mac, every
+            // launch: opened from Launchpad, ProofPoll came up behind the
+            // other windows and its Dock icon had to be clicked (0.6.0-beta.9).
+            if relaunched || after_update || cfg!(target_os = "macos") {
+                bring_to_front(app.handle(), "at launch");
             }
 
             // SIGTERM / SIGINT (Ctrl+C, shutdown, `kill <pid>`, a package
@@ -153,6 +273,7 @@ pub fn run() {
             // tauri.conf.json land under a `resources/` subdir there, so
             // we append that to match dev's layout.
             let resource_dir = resolve_resource_dir(app.handle(), &app_state.device_root);
+            let (kit_device_root, kit_resources) = (app_state.device_root.clone(), resource_dir.clone());
 
             // Auto-start the conductor in the background.
             let startup_state = app_state.clone();
@@ -169,7 +290,6 @@ pub fn run() {
                 let data_dir = startup_state.data_dir.clone();
 
                 let monitor_handle = app_handle.clone();
-                let migration_handle = app_handle.clone();
                 match conductor::start_holochain(
                     app_handle,
                     startup_state.clone(),
@@ -191,95 +311,43 @@ pub fn run() {
                         // No-op on non-Windows platforms.
                         // Also after "Open as this identity" on every
                         // platform: the relaunch must end up in front.
+                        // On a Mac, only when the window has not had the
+                        // focus at all since this launch: a person who was
+                        // in ProofPoll and went elsewhere is left there.
                         if cfg!(target_os = "windows")
                             || startup_state
-                                .relaunched_into_identity
+                                .raise_when_ready
                                 .load(std::sync::atomic::Ordering::Relaxed)
+                            || (cfg!(target_os = "macos") && !WINDOW_HAD_FOCUS.load(std::sync::atomic::Ordering::Relaxed))
                         {
-                            use tauri::Manager;
-                            if let Some(win) = monitor_handle.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
+                            bring_to_front(&monitor_handle, "once ready");
                         }
 
-                        let admin_port = result.handle.admin_port_07;
-                        let app_port = result.handle.app_port_07;
-                        let conductor_pid = result.handle.conductor_pid;
-                        let conductor_pid_07 = result.handle.conductor_pid_07;
-                        let needs_migration = result.needs_migration;
-                        let v1_3_available = result.app_client_v1_3.is_some();
+                        conductor::apply_started(&startup_state, &monitor_handle, result).await;
 
-                        *startup_state.conductor_handle.lock().unwrap() = Some(result.handle);
-                        *startup_state.agent_pub_key.lock().unwrap() = Some(result.agent_key);
-                        *startup_state.app_client.lock().await = Some(result.app_client);
-                        *startup_state.app_client_v1_3.lock().await = result.app_client_v1_3;
-                        *startup_state.app_client_v1_2.lock().await = result.app_client_v1_2;
-                        *startup_state.app_client_v1_1.lock().await = result.app_client_v1_1;
-                        *startup_state.app_client_v1_0.lock().await = result.app_client_v1_0;
-                        *startup_state.lair_client.lock().await = Some(result.lair_client);
-                        *startup_state.conductor_status.lock().unwrap() =
-                            conductor::ConductorStatus::Ready { admin_port, app_port };
+                        // Each line's kit, set aside once a run.
+                        kits::refresh_once(kit_device_root.clone(), kit_resources.clone());
 
-                        // Start background health monitor
-                        conductor::spawn_health_monitor(
-                            conductor_pid,
+                        // Started with no network: reconnect by itself once
+                        // the rendezvous answers.
+                        conductor::spawn_reconnect_when_online(
                             startup_state.clone(),
                             monitor_handle.clone(),
                         );
-                        conductor::spawn_health_monitor(
-                            conductor_pid_07,
-                            startup_state.clone(),
-                            monitor_handle,
-                        );
 
-                        // Run migration if the previous version is installed and
-                        // migration hasn't completed yet.
-                        let should_migrate = needs_migration || {
-                            let ms = startup_state.migration_state.lock().await;
-                            v1_3_available
-                                && ms.status != migration::MigrationStatus::Complete
-                        };
-                        if should_migrate {
-                            let migration_state = startup_state.clone();
-                            tauri::async_runtime::spawn(async move {
-                                log::info!("Starting migration to {}...", dna::ACTIVE_APP_ID);
-                                match migration::run_migration(
-                                    &migration_state,
-                                    &migration_handle,
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        log::info!("Migration completed successfully");
-                                        // Start retry loop for pending votes
-                                        migration::spawn_migration_retry_loop(
-                                            migration_state,
-                                            migration_handle,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::error!("Migration failed: {}", e);
-                                        let mut ms = migration_state.migration_state.lock().await;
-                                        ms.status = migration::MigrationStatus::Error(e);
-                                        ms.save(&migration_state.data_dir);
-                                    }
-                                }
-                            });
-                        } else {
-                            // Check if there are pending votes from a previous run
-                            let has_pending = {
-                                let ms = startup_state.migration_state.lock().await;
-                                !ms.votes_pending.is_empty()
-                            };
-                            if has_pending {
-                                let retry_state = startup_state.clone();
-                                migration::spawn_migration_retry_loop(
-                                    retry_state,
-                                    migration_handle,
-                                );
-                            }
-                        }
+                        // Both lines watched while the app runs: a conductor
+                        // that stops is started again, and the lines restart
+                        // at a quiet moment when one holds too much memory.
+                        conductor::spawn_watch(startup_state.clone(), monitor_handle);
+
+                        // What this install wrote on v1.3 and v1.4 is carried
+                        // to v1.5 with its proofs, in the background, until
+                        // nothing is left (carry_move.rs). It replaces the
+                        // v1.3 to v1.4 move, which wrote records again.
+                        carry_move::spawn(startup_state.clone());
+                        // A Disconnect a network refused last time is
+                        // finished now (disconnect.rs).
+                        disconnect::spawn(startup_state.clone());
                     }
                     Err(e) => {
                         log::error!("Failed to start conductor: {}", e);
@@ -297,30 +365,41 @@ pub fn run() {
             commands::launch_vault,
             vault_probe::probe_vault,
             vault_probe::restart_app,
+            vault_probe::vault_holds_another_identity,
+            vault_probe::test_vault_url,
+            commands::restore_go_on,
+            commands::restore_try_again,
+            updater::update_status,
+            updater::set_update_prefs,
+            updater::dismiss_updated,
+            updater::restart_to_update,
             // ── Your app commands (replace these) ─────────────────
-            commands::create_poll,
-            commands::get_poll,
-            commands::get_all_polls,
-            commands::delete_poll,
-            commands::cast_vote,
-            commands::get_poll_votes,
+            polls::create_poll,
+            polls::get_poll,
+            polls::get_all_polls,
+            polls::delete_poll,
+            polls::cast_vote,
+            polls::get_poll_votes,
             // ── Community moderation (keep or adapt) ──────────────
-            commands::flag_poll,
-            commands::get_poll_flags,
-            commands::remove_flag,
-            commands::get_flag_threshold,
+            polls::flag_poll,
+            polls::get_poll_flags,
+            polls::remove_flag,
+            polls::get_flag_threshold,
             // ── Flowsta identity linking (keep as-is) ─────────────
             commands::get_cached_profile,
             commands::save_profile_cache,
             commands::commit_identity_link,
             commands::get_linked_agents,
+            commands::identity_linked_on_active,
             commands::get_my_agent_set,
             commands::get_identity_link,
             commands::revoke_identity_link,
+            link_token::get_vault_link_token,
+            link_token::save_vault_link_token,
+            link_token::clear_vault_link_token,
             // ── Data export + migration (keep as-is) ──────────────
             commands::get_export_data,
             commands::get_migration_status,
-            commands::abandon_pending_votes,
             // ── CAL-compliant backup + reinstall recovery ──────────
             // See the lair recovery notes
             commands::decode_record_for_export,
@@ -329,16 +408,17 @@ pub fn run() {
             commands::get_last_backup_outcome,
             // ── Agent-seed escrow: adopt / re-key (authorship survives
             //    machine death) ─────────────────────────────────────
+            seed_adopt::get_escrowed_seed,
             seed_adopt::get_seed_escrow_state,
             seed_adopt::adopt_escrowed_seed,
             seed_adopt::rekey_device_agent,
             // ── Encrypted entries (v1.3) ───────────────────────────
-            commands::save_vote_rationale,
-            commands::get_vote_rationale,
-            commands::save_draft_poll,
-            commands::get_my_drafts,
-            commands::publish_draft,
-            commands::delete_draft,
+            polls::save_vote_rationale,
+            polls::get_vote_rationale,
+            polls::save_draft_poll,
+            polls::get_my_drafts,
+            polls::publish_draft,
+            polls::delete_draft,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -349,12 +429,12 @@ pub fn run() {
             // also has PR_SET_PDEATHSIG; macOS and Windows have only this
             // plus the sweep at the next launch.
             if let tauri::RunEvent::Exit = event {
-                let handle = app_handle
-                    .try_state::<Arc<AppState>>()
-                    .and_then(|s| s.conductor_handle.lock().ok().and_then(|mut h| h.take()));
-                if let Some(h) = handle {
-                    h.shutdown();
+                // A downloaded update installs on quit (Windows, macOS); it
+                // stops the conductors cleanly itself first.
+                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    updater::install_on_quit(app_handle, &state.device_root);
                 }
+                conductor::stop_lines();
             }
         });
 }

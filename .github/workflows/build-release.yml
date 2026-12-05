@@ -61,12 +61,32 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#proofpoll-v}" >> $GITHUB_OUTPUT
 
+      # The release notes are the README's What's New entry for this version
+      # (the block from "### v<version>" to the next "### v" heading). A
+      # release without one stops here rather than publishing a placeholder.
+      - name: What's new, from the README
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          awk -v head="### v${VERSION} " '
+            index($0, head) == 1 { flag=1; next }
+            flag && /^### v/ { exit }
+            flag && /^## / { exit }
+            flag { print }
+          ' README.md > /tmp/whats-new.md
+          if ! grep -q '[^[:space:]]' /tmp/whats-new.md; then
+            echo "::error::README.md has no What's New entry for v${VERSION} (a '### v${VERSION} - <date>' heading)"
+            exit 1
+          fi
+          cat /tmp/whats-new.md
+
       - name: Create GitHub Release
         id: create-release
         uses: actions/github-script@v8
         with:
           script: |
+            const fs = require('fs');
             const version = "${{ steps.version.outputs.version }}";
+            const whatsNew = fs.readFileSync('/tmp/whats-new.md', 'utf8').trim();
             // Tags like proofpoll-v1.4.0 are stable; -betaN / -rcN are
             // pre-releases. Marking pre-releases correctly keeps them out
             // of GitHub's "Latest" slot when published.
@@ -80,33 +100,32 @@ jobs:
             const winPublisher = (process.env.WINDOWS_PUBLISHER || '').trim();
             const macSigned = process.env.MACOS_SIGNED === 'true';
             const windowsLine = winSigned
-              ? `- **Windows** — \`.exe\` installer or \`.msi\`${winPublisher ? ` (code-signed; verified publisher **${winPublisher}**)` : ' (code-signed)'}`
+              ? `- **Windows:** \`.exe\` installer or \`.msi\`${winPublisher ? ` (code-signed; verified publisher **${winPublisher}**)` : ' (code-signed)'}`
               : isBeta
-                ? '- **Windows** — `.exe` installer (beta builds are not code-signed — SmartScreen shows a warning on first launch; verify via `SHA256SUMS.txt`)'
-                : '- **Windows** — `.exe` installer or `.msi` (unsigned — SmartScreen shows a warning on first launch; verify via `SHA256SUMS.txt` or build from source)';
+                ? '- **Windows:** `.exe` installer (beta builds are not code-signed, so SmartScreen shows a warning on first launch; verify via `SHA256SUMS.txt`)'
+                : '- **Windows:** `.exe` installer or `.msi` (unsigned, so SmartScreen shows a warning on first launch; verify via `SHA256SUMS.txt` or build from source)';
             const macLine = macSigned
-              ? '- **macOS** — `.dmg` (Intel or Apple Silicon, signed + notarized)'
-              : '- **macOS** — `.dmg` (Intel or Apple Silicon; unsigned — Gatekeeper requires right-click → Open on first launch)';
+              ? '- **macOS:** `.dmg` (Intel or Apple Silicon, signed and notarized)'
+              : '- **macOS:** `.dmg` (Intel or Apple Silicon; unsigned, so Gatekeeper requires right-click, Open on first launch)';
             const body = [
               `## ProofPoll v${version}`,
               '',
-              "**Verified polls that can't be faked, censored, or quietly rewritten — running on your own machine, owned by the people who use them.**",
+              "**Verified polls that can't be faked, censored, or quietly rewritten, running on your own machine and owned by the people who use them.**",
               '',
               'ProofPoll is a free, open-source desktop app for polls and votes where the results actually mean something:',
               '',
-              '- **One identity, one vote.** Voters link a verified [Flowsta](https://flowsta.com) identity, so every vote resolves to a single identity — even across all their devices — and duplicates are dropped.',
-              "- **No one can rewrite or delete it.** Polls and votes live on a peer-to-peer Holochain network, replicated and validated across everyone who runs the app. There's no admin who can change a result or take a poll down — not even us.",
-              '- **Private data on a public network.** Attach a private rationale to a vote, or draft a poll before publishing — ProofPoll encrypts it on your machine before it ever leaves.',
+              '- **One identity, one vote.** Voters link a verified [Flowsta](https://flowsta.com) identity, so every vote resolves to a single identity, even across all their devices, and duplicates are dropped.',
+              "- **No one can rewrite or delete it.** Polls and votes live on a peer-to-peer Holochain network, replicated and validated across everyone who runs the app. There's no admin who can change a result or take a poll down, not even us.",
+              '- **Private data on a public network.** Attach a private rationale to a vote, or draft a poll before publishing: ProofPoll encrypts it on your machine before it ever leaves.',
               '',
-              'Built on **[Flowsta Vault](https://flowsta.com/vault/)** (your identity and keys stay on your own machine), and a complete, fork-ready template for any desktop Holochain app — see the [forking guide](https://github.com/WeAreFlowsta/ProofPoll#forking-guide).',
+              'Built on **[Flowsta Vault](https://flowsta.com/vault/)** (your identity and keys stay on your own machine), and a complete, fork-ready template for any desktop Holochain app: see the [forking guide](https://github.com/WeAreFlowsta/ProofPoll#forking-guide).',
               '',
               "### What's new in this release",
-              '<!-- Edit this section with the highlights for this release: new features, fixes, security/integrity changes. -->',
-              '- _See the commit history for full details._',
+              whatsNew,
               '',
               '### Downloads',
               'Pick your platform from the assets below:',
-              '- **Linux** — `.deb` or `.rpm`; betas ship `.deb` only (AppImage is not provided: its sandboxing breaks the embedded Holochain conductor)',
+              '- **Linux:** `.deb` or `.rpm`; betas ship `.deb` only (AppImage is not provided: its sandboxing breaks the embedded Holochain conductor)',
               macLine,
               windowsLine,
               '',
@@ -189,15 +208,23 @@ jobs:
             librsvg2-dev \
             patchelf
 
+      # Node 22: the build tools need 22.19 or later (undici 8); Node 20 ended
+      # in April 2026.
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml pins the compiler; rustup installs that toolchain
+      # with the host target only, so the matrix target is added to it here
+      # (the Vault's Intel macOS build of 1.7.0-beta2 failed without this).
+      - name: Add the build target to the pinned toolchain
+        run: rustup target add ${{ matrix.target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -219,16 +246,29 @@ jobs:
         env:
           HC_RELEASE_07: holochain-0.7.1
           HC_RELEASE_06: holochain-0.6.1
+          # The 0.7 conductor: the official source with the patches listed at
+          # https://github.com/WeAreFlowsta/holochain-build (the key stores
+          # and the 0.6.1 line are the official releases).
+          HC_BUILD_07: holochain-0.7.1-flowsta.4
         run: |
           mkdir -p src-tauri/binaries
-          base="https://github.com/holochain/holochain/releases/download"
+          pinned() { awk -v k="$1" '$1 !~ /^#/ && $2 == k { print $1 }' .github/holochain-sidecars.sha256; }
+          sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+          check() { # file, release/asset
+            w=$(pinned "$2"); g=$(sha "$1")
+            [ -n "$w" ] && [ "$g" = "$w" ] || { echo "$2: SHA-256 $g does not match the pinned ${w:-(none)}"; exit 1; }
+          }
           fetch() { # release, upstream name, our name
+            case "$1" in
+              *-flowsta.*) base="https://github.com/WeAreFlowsta/holochain-build/releases/download" ;;
+              *) base="https://github.com/holochain/holochain/releases/download" ;;
+            esac
             dest="src-tauri/binaries/$3-${{ matrix.target }}"
             curl -fsSL "${base}/$1/$2-${{ matrix.target }}" -o "$dest"
             chmod +x "$dest"
-            test "$(wc -c < "$dest")" -gt 1000000 || { echo "$2 ($1) download too small"; exit 1; }
+            check "$dest" "$1/$2-${{ matrix.target }}"
           }
-          fetch "$HC_RELEASE_07" holochain proofpoll-holochain
+          fetch "$HC_BUILD_07" holochain proofpoll-holochain
           fetch "$HC_RELEASE_06" holochain proofpoll-holochain-06
           fetch "$HC_RELEASE_06" lair-keystore proofpoll-lair-keystore
           fetch "$HC_RELEASE_07" lair-keystore proofpoll-lair-keystore-07
@@ -239,20 +279,30 @@ jobs:
         env:
           HC_RELEASE_07: holochain-0.7.1
           HC_RELEASE_06: holochain-0.6.1
+          # The 0.7 conductor: the official source with the patches listed at
+          # https://github.com/WeAreFlowsta/holochain-build (the key stores
+          # and the 0.6.1 line are the official releases).
+          HC_BUILD_07: holochain-0.7.1-flowsta.4
         run: |
           New-Item -ItemType Directory -Force -Path src-tauri/binaries
-          $base = "https://github.com/holochain/holochain/releases/download"
           $t = "${{ matrix.target }}"
           $wanted = @(
-            @{ rel = $env:HC_RELEASE_07; up = "holochain"; ours = "proofpoll-holochain" },
+            @{ rel = $env:HC_BUILD_07; up = "holochain"; ours = "proofpoll-holochain" },
             @{ rel = $env:HC_RELEASE_06; up = "holochain"; ours = "proofpoll-holochain-06" },
             @{ rel = $env:HC_RELEASE_06; up = "lair-keystore"; ours = "proofpoll-lair-keystore" },
             @{ rel = $env:HC_RELEASE_07; up = "lair-keystore"; ours = "proofpoll-lair-keystore-07" }
           )
+          function Assert-Pinned($file, $key) {
+            $want = Get-Content .github/holochain-sidecars.sha256 | Where-Object { $_ -notmatch '^\s*#' } |
+              ForEach-Object { $p = $_ -split '\s+'; if ($p[1] -eq $key) { $p[0] } } | Select-Object -First 1
+            $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+            if (-not $want -or $got -ne $want) { throw "${key}: SHA-256 $got does not match the pinned $want" }
+          }
           foreach ($w in $wanted) {
+            $base = if ($w.rel -like "*-flowsta.*") { "https://github.com/WeAreFlowsta/holochain-build/releases/download" } else { "https://github.com/holochain/holochain/releases/download" }
             $dest = "src-tauri/binaries/$($w.ours)-$t.exe"
             Invoke-WebRequest "$base/$($w.rel)/$($w.up)-$t.exe" -OutFile $dest
-            if ((Get-Item $dest).Length -lt 1000000) { throw "$($w.up) ($($w.rel)) download too small" }
+            Assert-Pinned $dest "$($w.rel)/$($w.up)-$t.exe"
           }
 
       - name: Install frontend dependencies
@@ -316,6 +366,9 @@ jobs:
           $zip = Join-Path $env:RUNNER_TEMP "CodeSignTool.zip"
           $dest = Join-Path $env:RUNNER_TEMP "CodeSignTool"
           Invoke-WebRequest -Uri $url -OutFile $zip
+          # The tool is handed the eSigner secrets: only the pinned zip runs.
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne "f14b1e1ef14bfa1fd00279c363aab0debbf5dcfba0e4bcdce5d22bb771de0e3a") { throw "CodeSignTool v1.3.2: SHA-256 $got does not match the pinned f14b1e1ef14bfa1fd00279c363aab0debbf5dcfba0e4bcdce5d22bb771de0e3a" }
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           "CODE_SIGN_TOOL_DIR=$dest" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -344,9 +397,14 @@ jobs:
       # `APPLE_SIGNING_IDENTITY: '-'` fallback when not on macOS keeps
       # tauri-action's signing step from erroring on Linux/Windows.
       - name: Build Tauri app
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@action-v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The updater's own signature on each updater file (the public key
+          # is in tauri.conf.json). Only release builds make updater files
+          # (tauri.updater.conf.json below); test and local builds don't.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # sign-windows.ps1 no-ops when this is 1 (betas skip signing).
           PROOFPOLL_SKIP_WINDOWS_SIGNING: ${{ steps.prerelease.outputs.is_beta }}
           # Default the signing identity to '-' (ad-hoc) when not on
@@ -355,7 +413,37 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != '' && env.APPLE_SIGNING_IDENTITY || '-' }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --target ${{ matrix.target }}${{ steps.tauri_args.outputs.extra }}
+          # The version file is written after the renames (publish-release),
+          # so its links are the final names.
+          includeUpdaterJson: false
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.updater.conf.json${{ steps.tauri_args.outputs.extra }}
+
+      # The four sidecars' SHA-256 as they ship (after code signing; macOS
+      # signs them at bundle time, so they differ from the upstream pins),
+      # read from inside the final package and published beside the
+      # downloads. A later release compiles them into its kit descriptors
+      # (`KitBinary::accepted`), so a restored binary is checked against a
+      # hash from a signed release, not a build log.
+      - name: Sidecar hashes after signing
+        shell: bash
+        run: node scripts/kit-hashes.mjs "${{ matrix.target }}" "src-tauri/target/${{ matrix.target }}/release/bundle" "kit-hashes-${{ matrix.target }}.json"
+
+      - name: Publish the sidecar hashes
+        uses: actions/github-script@v8
+        env:
+          release_id: ${{ needs.create-release.outputs.release_id }}
+          file: kit-hashes-${{ matrix.target }}.json
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const release_id = Number(process.env.release_id);
+            const name = process.env.file;
+            const { data: assets } = await github.rest.repos.listReleaseAssets({ owner, repo, release_id, per_page: 100 });
+            for (const a of assets) {
+              if (a.name === name) await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: a.id });
+            }
+            await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id, name, data: fs.readFileSync(name) });
 
       - name: Dump Windows signing transcript on failure
         if: failure() && runner.os == 'Windows'
@@ -370,8 +458,54 @@ jobs:
             Write-Host "No sign-windows.log at $log"
           }
 
+  carrier:
+    # The ProofPoll node's carrier (carrier/), built on Debian bookworm so it
+    # loads in the node agent's image (node:22-slim, glibc 2.36); attached
+    # as proofpoll-carrier-<version>-linux-x64. The node image pins it by
+    # its SHA-256 (SHA256SUMS.txt lists it).
+    needs: create-release
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential perl pkg-config
+
+      - uses: actions/checkout@v5
+
+      - name: Rust (the version rust-toolchain.toml pins)
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Test and build
+        working-directory: carrier
+        run: |
+          cargo test --release --locked
+          cargo build --release --locked
+          ldd target/release/proofpoll-carrier
+          sha256sum target/release/proofpoll-carrier
+
+      - name: Attach to the release
+        uses: actions/github-script@v8
+        env:
+          release_id: ${{ needs.create-release.outputs.release_id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const release_id = Number(process.env.release_id);
+            const version = context.ref.replace('refs/tags/proofpoll-v', '');
+            const name = `proofpoll-carrier-${version}-linux-x64`;
+            const { data: assets } = await github.rest.repos.listReleaseAssets({ owner, repo, release_id, per_page: 100 });
+            for (const a of assets) {
+              if (a.name === name) await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: a.id });
+            }
+            await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id, name, data: fs.readFileSync('carrier/target/release/proofpoll-carrier') });
+
   publish-release:
-    needs: [create-release, build]
+    needs: [create-release, build, carrier]
     runs-on: ubuntu-latest
     steps:
       - name: Rename release assets
@@ -404,6 +538,10 @@ jobs:
               '_x64.app.tar.gz': `_${version}-macOS-Intel.app.tar.gz`,
               '_aarch64.app.tar.gz.sig': `_${version}-macOS-Apple-Silicon.app.tar.gz.sig`,
               '_x64.app.tar.gz.sig': `_${version}-macOS-Intel.app.tar.gz.sig`,
+              '_x64-setup.exe.sig': '-Windows-Setup.exe.sig',
+              '_x64_en-US.msi.sig': '-Windows.msi.sig',
+              '_amd64.deb.sig': '-Linux.deb.sig',
+              '-1.x86_64.rpm.sig': '-Linux.rpm.sig',
             };
 
             for (const asset of assets) {
@@ -421,6 +559,58 @@ jobs:
                 }
               }
             }
+
+      # The updater's version file (Tauri's latest.json), written after the
+      # renames so its links are the final download names: each platform's
+      # updater file and the content of its .sig. Two keys per platform: the
+      # updater looks for <os>-<arch>-<installer> first, then <os>-<arch>.
+      # ProofPoll reads it only after the release manifest (signed by Team
+      # Flowsta, flowsta-dht-node tools/release-manifest.mjs) names the same
+      # version.
+      # The links are built from the tag: the release is still a draft here,
+      # and a draft asset's browser_download_url is a temporary untagged-...
+      # address that stops working once the release is published.
+      - name: Updater version file
+        uses: actions/github-script@v8
+        env:
+          release_id: ${{ needs.create-release.outputs.release_id }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const release_id = Number(process.env.release_id);
+            const version = context.ref.replace('refs/tags/proofpoll-v', '');
+            const tag = context.ref.replace('refs/tags/', '');
+            const { data: assets } = await github.rest.repos.listReleaseAssets({ owner, repo, release_id, per_page: 100 });
+            const text = async (a) => Buffer.from((await github.request('GET /repos/{owner}/{repo}/releases/assets/{asset_id}', { owner, repo, asset_id: a.id, headers: { accept: 'application/octet-stream' } })).data).toString('utf8').trim();
+            const files = [
+              ['-macOS-Apple-Silicon.app.tar.gz', ['darwin-aarch64-app', 'darwin-aarch64']],
+              ['-macOS-Intel.app.tar.gz', ['darwin-x86_64-app', 'darwin-x86_64']],
+              ['-Windows-Setup.exe', ['windows-x86_64-nsis', 'windows-x86_64']],
+              ['-Windows.msi', ['windows-x86_64-msi']],
+              ['-Linux.deb', ['linux-x86_64-deb', 'linux-x86_64']],
+              ['-Linux.rpm', ['linux-x86_64-rpm']],
+            ];
+            const platforms = {};
+            for (const [suffix, keys] of files) {
+              const file = assets.find((a) => a.name.endsWith(suffix));
+              const sig = assets.find((a) => a.name.endsWith(`${suffix}.sig`));
+              if (!file || !sig) { console.log(`no updater file for ${suffix}`); continue; }
+              const signature = await text(sig);
+              const url = `https://github.com/${owner}/${repo}/releases/download/${tag}/${encodeURIComponent(file.name)}`;
+              for (const k of keys) platforms[k] = { signature, url };
+            }
+            if (Object.keys(platforms).length === 0) throw new Error('no updater files: is TAURI_SIGNING_PRIVATE_KEY set?');
+            const latest = {
+              version,
+              notes: `https://github.com/${owner}/${repo}/releases/tag/proofpoll-v${version}`,
+              pub_date: new Date().toISOString(),
+              platforms,
+            };
+            for (const a of assets) {
+              if (a.name === 'latest.json') await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: a.id });
+            }
+            await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id, name: 'latest.json', data: JSON.stringify(latest, null, 2) + '\n' });
+            console.log(`latest.json: ${version}, ${Object.keys(platforms).join(', ')}`);
 
       # Hash every published asset (after the renames above, so the names in
       # SHA256SUMS.txt match the final download filenames) and attach the
@@ -448,9 +638,10 @@ jobs:
               }
             }
 
+            const installer = (name) => /\.(dmg|deb|rpm|msi)$|-Setup\.exe$/.test(name);
             const lines = [];
             for (const a of assets) {
-              if (a.name === 'SHA256SUMS.txt') continue;
+              if (!installer(a.name)) continue;
               const res = await github.request(
                 'GET /repos/{owner}/{repo}/releases/assets/{asset_id}',
                 { owner, repo, asset_id: a.id, headers: { accept: 'application/octet-stream' } }

@@ -1,6 +1,6 @@
 [package]
 name = "proofpoll"
-version = "0.5.0"
+version = "0.6.0"
 description = "ProofPoll - Verified polls with Flowsta identity linking"
 authors = ["ProofPoll"]
 license = "MIT"
@@ -30,7 +30,7 @@ lair_keystore_api = "=0.6.3"
 
 # Holochain conductor client (AdminWebsocket + AppWebsocket). Conductor 0.6.1
 # → Rust client 0.8.1 (released 2026-05-12 for Holochain 0.6.1).
-holochain_client = { version = "=0.8.1", default-features = false }
+holochain_client = { version = "=0.8.1", default-features = false, features = ["lair_signing"] }
 holochain_types = "=0.6.1"
 
 # Used by build_canonical_backup to dump + classify the full source chain
@@ -43,7 +43,7 @@ holochain_integrity_types = "=0.6.1"
 # the 0.6 crates read v1.0-v1.3 cells on the 0.6.1 conductor, the 0.7 crates
 # read v1.4 on the 0.7.1 conductor. A Record from one line does not decode
 # with the other; our own entry structs are msgpack and cross freely.
-holochain_client_07 = { package = "holochain_client", version = "=0.9.1", default-features = false }
+holochain_client_07 = { package = "holochain_client", version = "=0.9.1", default-features = false, features = ["lair_signing"] }
 holochain_types_07 = { package = "holochain_types", version = "=0.7.1" }
 holochain_integrity_types_07 = { package = "holochain_integrity_types", version = "=0.7.1" }
 holochain_state_types_07 = { package = "holochain_state_types", version = "=0.7.1" }
@@ -80,6 +80,36 @@ percent-encoding = "2"
 # Unix-only: process liveness check via `kill(pid, 0)` in
 # `spawn_health_monitor`. Windows uses a stubbed check (see conductor.rs).
 sysinfo = "0.33"
+
+# The app's own updates: the updater plugin (Tauri's signature on the file)
+# and the release manifest check (Team Flowsta's signature on the release).
+tauri-plugin-updater = "~2.12.0"
+flowsta-update-check = { git = "https://github.com/WeAreFlowsta/flowsta-update-check", rev = "1e892e20aa577a3ece65945b3d8f0fd4b95532f6" }
+url = "2"
+
+# The kit cache (and, from 0.5.2, the rest of the lines library): the same
+# rev as Flowsta Vault; its Holochain client pins are ProofPoll's own.
+async-trait = "0.1"
+flowsta-hc-lines = { git = "https://github.com/WeAreFlowsta/flowsta-hc-lines", rev = "0b977e9ba10d752778224121ad749cf2598c456b" }
+# The Flowsta side: finding the Vault, the identity link, the device key, adopt, profiles.
+flowsta-vault-client = { git = "https://github.com/WeAreFlowsta/flowsta-rust-sdk", rev = "af07a4c13922f1256f2efd3a4cb36657cafae5cd" }
+
+# The test harness's localhost server (feature `harness`, test builds only).
+axum = { version = "0.7", optional = true, default-features = false, features = ["http1", "json", "tokio"] }
+# Carried records (carried.rs): the checks a v1.5 validator runs, run
+# before a record is carried, and the harness's proof check.
+ed25519-dalek = "2.2"
+holo_hash_07 = { package = "holo_hash", version = "=0.7.1", features = ["hashing"] }
+serde_bytes = "0.11"
+# The embedded WebDriver the UI suite drives (feature `e2e`, test builds only).
+tauri-plugin-wdio-webdriver = { version = "1.4", optional = true }
+
+[features]
+# Test builds only (scripts/build-test-binary.sh), never a release build:
+# scripts/check-test-features.mjs refuses them in the default features and
+# in every workflow.
+harness = ["dep:axum"]
+e2e = ["harness", "dep:tauri-plugin-wdio-webdriver"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -4,11 +4,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { linkedContext, linkStateContext, displayNameContext, profilePictureContext, type LinkState } from "~/lib/context";
 import { sanitizeImageSrc } from "~/lib/sanitize";
-import { setSignInIntent } from "~/lib/signin";
+import { bindOpenProfile, CLIENT_ID, setSignInIntent, vaultLinkOptions } from "~/lib/signin";
+import { forgetLinkToken, signInWithVault } from "~/lib/vault-link";
+import { LINK_REFUSED_EVENT, vaultRefusalMessage } from "~/lib/errors";
 import {
   getLinkedAgents,
+  identityLinkedOnActive,
   getIdentityLink,
-  commitIdentityLink,
   revokeIdentityLink,
   getMigrationStatus,
   getCachedProfile,
@@ -34,12 +36,17 @@ import { setBackupTriggersEnabled, reportBackupOutcome } from "~/lib/backup";
 interface AppStatus {
   ready: boolean;
   agent_pub_key: string | null;
+  /** The key v1.4 runs as; differs only for a conductor-born 0.6 agent. */
+  agent_pub_key_07?: string | null;
   conductor_status:
     | { status: "stopped" }
     | { status: "starting"; message: string }
+    | { status: "restoring"; waited_secs: number; missing?: number; retry_in_secs?: number }
     | { status: "ready"; admin_port: number; app_port: number }
     | { status: "error"; message: string };
   relaunched_into_identity?: boolean;
+  /** This start's agent links are on v1.5 (the move carried them). */
+  links_carried?: boolean;
 }
 
 export default component$(() => {
@@ -65,10 +72,31 @@ export default component$(() => {
   const showSignIn = useSignal(false);
   const migration = useSignal<MigrationState | null>(null);
   const migrationDismissed = useSignal(false);
+  // The app's own updates: one downloaded and checked, waiting for a
+  // restart; and, once after an update, what this copy was updated to.
+  const updateReady = useSignal<{ version: string; notes_url: string; changes_line: boolean; asks_password: boolean } | null>(null);
+  // "Restart to update" under way: the step it is at (set on the click,
+  // then from `update-stage`), or "failed" when the install did not happen.
+  const updateStage = useSignal<"password" | "installing" | "restarting" | "failed" | null>(null);
+  const updatedFrom = useSignal<{ version: string; to: string; notes_url: string } | null>(null);
   const disconnecting = useSignal(false);
   // Step 2 of an adopt/re-key: the key was restored, the sign-in hasn't
   // happened yet (the adopt-relink-pending marker is on disk).
   const relinkPending = useSignal(false);
+  // Signed in, but the active network has no link of this install's key to
+  // the identity, made there or carried there: other people cannot see
+  // that what it writes there is this person's. Asked for from the banner,
+  // never in the background (a Vault dialog nobody started reads as the
+  // Vault forgetting the app).
+  const linkNeeded = useSignal(false);
+  const linkConfirming = useSignal(false);
+  // Why the Vault did not confirm it, in words for the banner.
+  const linkConfirmError = useSignal<string | null>(null);
+  // The Vault refused a call over this profile's link: it no longer knows
+  // the link's token (the person removed ProofPoll in the Vault, or the
+  // Vault was reset), or the link needs a token this profile does not
+  // hold. Signing in again makes a new link; the banner offers it.
+  const reconnectNeeded = useSignal(false);
 
   useVisibleTask$(({ cleanup }) => {
     let active = true;
@@ -89,6 +117,38 @@ export default component$(() => {
       unlistenStatus = unlisten;
     });
 
+    // The move to this version reports as it goes: the banner's count rises
+    // while it runs, and the banner goes when it is done.
+    const unlistenMigration: (() => void)[] = [];
+    listen("migration-progress", async () => {
+      try {
+        const ms = await getMigrationStatus();
+        if (ms.status === "InProgress") migration.value = ms;
+      } catch {
+        // The next event tries again.
+      }
+    }).then((unlisten) => unlistenMigration.push(unlisten));
+    listen("migration-complete", () => {
+      migration.value = null;
+    }).then((unlisten) => unlistenMigration.push(unlisten));
+
+    invoke<{ ready: typeof updateReady.value; updated: typeof updatedFrom.value }>("update_status")
+      .then((st) => {
+        updateReady.value = st.ready;
+        updatedFrom.value = st.updated;
+      })
+      .catch(() => {});
+    // Null when the waiting download was dropped (automatic updates switched off).
+    listen<typeof updateReady.value>("update-ready", (event) => {
+      updateReady.value = event.payload;
+    }).then((unlisten) => unlistenMigration.push(unlisten));
+    listen<"password" | "installing" | "restarting">("update-stage", (event) => {
+      updateStage.value = event.payload;
+    }).then((unlisten) => unlistenMigration.push(unlisten));
+    listen(LINK_REFUSED_EVENT, () => {
+      reconnectNeeded.value = true;
+    }).then((unlisten) => unlistenMigration.push(unlisten));
+
     const startBackup = async () => {
       // Write-triggered backups share the auto-backup's on/off signal: a
       // CONFIRMED identity. The hourly run below covers long sessions; the
@@ -104,25 +164,27 @@ export default component$(() => {
         // it as JSON. Vault recognises the shape and renders per-entry-type
         // counts in the UI plus inlines human_readable views in CAL §4.2.1
         // exports — see backup.rs::is_canonical_backup over in flowsta-vault.
+        const pin = await vaultLinkOptions();
         stopAutoBackup = startAutoBackup({
-          clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
+          clientId: CLIENT_ID,
           appName: "ProofPoll",
+          ...pin,
           intervalMinutes: 60,
           // clientId rides along so the Rust side can check the Vault's
           // escrowed seed BEFORE building a payload - without that gate, a
           // fresh install's first backup would overwrite the seed a
           // machine-death restore needs (see seed_adopt::backup_escrow_gate).
-          getData: () =>
-            invoke("build_canonical_backup", {
-              clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
-            }),
+          getData: () => invoke("build_canonical_backup", { clientId: CLIENT_ID }),
           onSuccess: (r) => {
             console.log(`[ProofPoll] Vault backup: ${r.dataSize} bytes`);
             reportBackupOutcome(true, "saved", r.dataSize);
           },
           onError: (e) => {
-            console.warn("[ProofPoll] Vault backup skipped:", e.message);
-            reportBackupOutcome(false, e.message);
+            // A refusal about this app's connection is said in
+            // ProofPoll's words (and raises the offer to connect again).
+            const message = vaultRefusalMessage(e) ?? e.message;
+            console.warn("[ProofPoll] Vault backup skipped:", message);
+            reportBackupOutcome(false, message);
           },
         });
       } catch {
@@ -188,13 +250,22 @@ export default component$(() => {
       // this app is linked would come back "no" and read as "someone else"
       // (seen 2026-09-28: a reset Vault raised the mismatch banner while
       // the Rust gate, correctly, still allowed writes). No banner.
+      // Unlocked and naming nobody: the Vault names its identity only to an
+      // app connected under it, so it may hold one this ProofPoll has never
+      // been connected under. Asked about the identity this profile IS
+      // connected under, it says plainly when it holds another.
+      if (vaultLive.unlocked && vaultLive.initialized !== false && !vaultLive.agent_pub_key && localLink) {
+        const another = await invoke<boolean>("vault_holds_another_identity", { appAgentPubKey: agentPubKey }).catch(() => false);
+        if (another) return "mismatch";
+      }
       if (!vaultLive.unlocked || vaultLive.initialized === false || !vaultLive.agent_pub_key) {
         return "offline";
       }
 
       const vaultStatus = await getFlowstaLinkStatus({
-        clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
+        clientId: CLIENT_ID,
         localAgentPubKey: agentPubKey,
+        ...(await vaultLinkOptions()),
       }).catch(() => ({ state: "offline" as const }));
       if (vaultStatus.state === "linked") return "linked";
       if (vaultStatus.state === "offline") return "offline";
@@ -202,6 +273,28 @@ export default component$(() => {
       // unlinked deliberately or switched accounts. Surface the choice via
       // the banner; never auto-revoke their data.
       return "mismatch";
+    };
+
+    // Once a session, after this start's agent links are on v1.5 (a check
+    // before the move carried them would find none): does the active
+    // network link this install's key to the identity? Asked again on the
+    // link poll's ticks until the network answers.
+    let activeLinkChecked = false;
+    let activeLinkChecking = false;
+    const checkActiveLink = async (linkKey: string) => {
+      if (activeLinkChecked || activeLinkChecking || linkState.value !== "linked") return;
+      activeLinkChecking = true;
+      try {
+        const s = await invoke<AppStatus>("get_app_status");
+        if (!s.links_carried) return;
+        const ok = await identityLinkedOnActive(linkKey);
+        activeLinkChecked = true;
+        linkNeeded.value = !ok;
+      } catch {
+        // The network did not answer: the next tick asks again.
+      } finally {
+        activeLinkChecking = false;
+      }
     };
 
     const poll = async () => {
@@ -218,8 +311,15 @@ export default component$(() => {
             } catch {
               // Marker unreadable — the identity page still offers the flow
             }
-            if (s.agent_pub_key) {
-              const state = await computeLinkState(s.agent_pub_key);
+            // The key the active network (v1.5) runs as: its link is made
+            // for that key (the 0.7 line's, when the 0.6 one was
+            // conductor-born).
+            const linkKey = s.agent_pub_key_07 ?? s.agent_pub_key;
+            if (linkKey) {
+              // The SDK takes the open profile's identity and link token
+              // before the first call to the Vault.
+              await bindOpenProfile();
+              const state = await computeLinkState(linkKey);
               linkState.value = state;
               // Basic writes need a signed-in install, not a live Vault -
               // `offline` (linked, Vault locked or closed) is writable.
@@ -234,7 +334,9 @@ export default component$(() => {
                 autoSignInDone.value = true;
                 try {
                   const live = await invoke<VaultProbe | null>("probe_vault");
-                  if (live?.unlocked && live.agent_pub_key) {
+                  // The Vault names its identity only once ProofPoll is
+                  // connected under it: unlocked is enough to start.
+                  if (live?.unlocked && live.initialized !== false) {
                     setSignInIntent({ autoLink: true });
                     nav("/identity/");
                   }
@@ -243,40 +345,10 @@ export default component$(() => {
                 }
               }
 
-              // Migration race: Vault confirms the link but the new DNA's
-              // DHT doesn't have an entry yet. Recreate it in the
-              // background so peers can verify. Safe against account
-              // switches: commit_identity_link hard-refuses binding any
-              // identity other than the one already linked AND live.
-              if (state === "linked") {
-                const dhtLinked = await getLinkedAgents(s.agent_pub_key)
-                  .then((a) => a.length > 0)
-                  .catch(() => false);
-                if (!dhtLinked) {
-                  const agentPubKey = s.agent_pub_key;
-                  import("@flowsta/holochain")
-                    .then(async ({ linkFlowstaIdentity }) => {
-                      try {
-                        const result = await linkFlowstaIdentity({
-                          appName: "ProofPoll",
-                          clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
-                          localAgentPubKey: agentPubKey,
-                        });
-                        if (result.success) {
-                          await commitIdentityLink(
-                            result.payload.vaultAgentPubKey,
-                            result.payload.vaultSignature,
-                          );
-                          console.log("[ProofPoll] DHT identity link re-created after migration");
-                        }
-                      } catch {
-                        // Vault dialog dismissed or identity guard refused —
-                        // the local link still works for display
-                      }
-                    })
-                    .catch(() => {});
-                }
-              }
+              // Signed in, but the active network may hold no link of this
+              // key (a key that never linked on an older version either):
+              // the banner offers it once the move's links are carried.
+              checkActiveLink(linkKey);
             }
 
             // Load profile: cache first, then Vault refresh.
@@ -327,7 +399,10 @@ export default component$(() => {
             // Check migration status
             try {
               const ms = await getMigrationStatus();
-              if (ms.status === "InProgress" || (ms.status === "Complete" && ms.votes_pending.length > 0)) {
+              // Only while the move runs. Votes parked for a poll whose author
+              // has not moved it yet still show and count where they are, so
+              // the app never tells anyone it waits on other people.
+              if (ms.status === "InProgress") {
                 migration.value = ms;
               }
             } catch {
@@ -348,14 +423,15 @@ export default component$(() => {
     // Poll link status so header updates after link/unlink on identity page
     const linkPoll = setInterval(async () => {
       const s = status.value;
-      if (!s?.ready || !s.agent_pub_key) return;
+      const linkKey = s?.agent_pub_key_07 ?? s?.agent_pub_key;
+      if (!s?.ready || !linkKey) return;
       try {
         // Same state-machine as the initial poll — recompute on every tick.
         // The user could have locked / unlocked Vault, switched accounts,
         // or unlinked from the Vault UI at any moment, and the layout
         // banner needs to reflect it within the polling cadence.
         const wasLinked = linked.value;
-        const nextState = await computeLinkState(s.agent_pub_key);
+        const nextState = await computeLinkState(linkKey);
 
         linkState.value = nextState;
         const nowLinked = nextState === "linked";
@@ -370,6 +446,16 @@ export default component$(() => {
         // A completed sign-in retires the step-2 restore prompt (the Rust
         // side clears the marker in commit_identity_link).
         if (nowLinked) relinkPending.value = false;
+
+        // The active network's link: asked once linked (again after a
+        // switch or a sign-out, which can change the answer).
+        if (nowLinked) checkActiveLink(linkKey);
+        else {
+          activeLinkChecked = false;
+          linkNeeded.value = false;
+        }
+        // Signed out: there is no link left to connect again.
+        if (nextState === "unlinked") reconnectNeeded.value = false;
 
         // Fetch profile when linked but profile is missing. Cache display
         // is fine in `offline` too; refreshing the cache is linked-only
@@ -421,6 +507,7 @@ export default component$(() => {
       clearInterval(linkPoll);
       stopBackup();
       if (unlistenStatus) unlistenStatus();
+      unlistenMigration.forEach((unlisten) => unlisten());
     });
   });
 
@@ -436,6 +523,14 @@ export default component$(() => {
     disconnecting.value = true;
     try {
       await revokeIdentityLink().catch(() => {});
+      // The profile has no link now: its link token and the SDK's binding
+      // go with it. The Vault is not asked to remove ProofPoll here: it
+      // holds another identity, and the one that was signed in keeps its
+      // entry until the person disconnects it there.
+      const s = status.value;
+      await forgetLinkToken(s?.agent_pub_key_07 ?? s?.agent_pub_key ?? null);
+      await bindOpenProfile();
+      reconnectNeeded.value = false;
       await saveProfileCache(null, null).catch(() => {});
       displayName.value = null;
       profilePicture.value = null;
@@ -451,6 +546,31 @@ export default component$(() => {
   const handleRelinkSignIn = $(() => {
     setSignInIntent({ autoLink: true });
     nav("/identity/");
+  });
+  // The link banners' action (confirm this device; connect again): the
+  // Vault signs the link of the key the active network runs as, it is
+  // written there, and the profile keeps the link's token.
+  // commit_identity_link refuses any identity but the one this install is
+  // linked to.
+  const handleConfirmLink = $(async () => {
+    const s = status.value;
+    const linkKey = s?.agent_pub_key_07 ?? s?.agent_pub_key;
+    if (!linkKey || linkConfirming.value) return;
+    const notConfirmed = "Your Vault did not confirm it. Try again with your Vault open and unlocked.";
+    linkConfirming.value = true;
+    linkConfirmError.value = null;
+    try {
+      if (await signInWithVault(linkKey)) {
+        linkNeeded.value = false;
+        reconnectNeeded.value = false;
+      } else {
+        linkConfirmError.value = notConfirmed;
+      }
+    } catch (e) {
+      linkConfirmError.value = vaultRefusalMessage(e) ?? notConfirmed;
+    } finally {
+      linkConfirming.value = false;
+    }
   });
   // A switch mid-session: relaunch, and ProofPoll opens on the profile of
   // the identity the Vault holds now (picked at launch) instead of staying
@@ -472,6 +592,7 @@ export default component$(() => {
             <nav class="flex gap-4">
               <Link
                 href="/"
+                data-testid="nav-polls"
                 class={`text-sm ${isActive("/") ? "text-indigo-400 font-medium" : "text-gray-400 hover:text-gray-200"}`}
               >
                 Polls
@@ -479,6 +600,7 @@ export default component$(() => {
               {linked.value ? (
                 <Link
                   href="/create/"
+                  data-testid="nav-create"
                   class={`text-sm ${isActive("/create/") ? "text-indigo-400 font-medium" : "text-gray-400 hover:text-gray-200"}`}
                 >
                   Create
@@ -486,6 +608,7 @@ export default component$(() => {
               ) : (
                 <button
                   type="button"
+                  data-testid="nav-create"
                   onClick$={() => (showSignIn.value = true)}
                   class={`text-sm ${isActive("/create/") ? "text-indigo-400 font-medium" : "text-gray-400 hover:text-gray-200"}`}
                 >
@@ -495,6 +618,7 @@ export default component$(() => {
               {linked.value && (
                 <Link
                   href="/drafts/"
+                  data-testid="nav-drafts"
                   class={`text-sm ${isActive("/drafts/") ? "text-indigo-400 font-medium" : "text-gray-400 hover:text-gray-200"}`}
                 >
                   Drafts
@@ -502,18 +626,53 @@ export default component$(() => {
               )}
               <Link
                 href="/identity/"
-                class={`text-sm ${isActive("/identity/") ? "text-indigo-400 font-medium" : "text-gray-400 hover:text-gray-200"}`}
+                data-testid="nav-settings"
+                class={`text-sm ${loc.url.pathname.startsWith("/identity/") || loc.url.pathname.startsWith("/settings/") ? "text-indigo-400 font-medium" : "text-gray-400 hover:text-gray-200"}`}
               >
-                Identity
+                Settings
               </Link>
             </nav>
           )}
         </div>
+        <div class="flex items-center gap-3">
+        {updateReady.value && (
+          <button
+            type="button"
+            data-testid="nav-restart-to-update"
+            disabled={updateStage.value !== null && updateStage.value !== "failed"}
+            title={
+              updateReady.value.asks_password
+                ? `Installs ProofPoll ${updateReady.value.version}, then closes and opens ProofPoll again. Your computer asks for your password first.`
+                : `Installs ProofPoll ${updateReady.value.version}, then closes and opens ProofPoll again.`
+            }
+            class="flex items-center gap-2 rounded-full bg-indigo-600 px-3 py-1 text-sm font-medium text-white transition-colors hover:bg-indigo-500 disabled:cursor-default disabled:bg-indigo-600/80"
+            onClick$={async () => {
+              // Said at once, before the password prompt or the conductors' stop.
+              updateStage.value = updateReady.value!.asks_password ? "password" : "installing";
+              try {
+                await invoke("restart_to_update");
+              } catch (e) {
+                console.error("Update did not install:", e);
+                updateStage.value = "failed";
+              }
+            }}
+          >
+            {updateStage.value !== null && updateStage.value !== "failed" && (
+              <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+            )}
+            {updateStage.value === "restarting"
+              ? "Reopening…"
+              : updateStage.value !== null && updateStage.value !== "failed"
+                ? "Installing…"
+                : "Restart to update"}
+          </button>
+        )}
         {status.value?.ready &&
           status.value.agent_pub_key &&
           (linkState.value === "unlinked" ? (
             <button
               type="button"
+              data-testid="nav-signin"
               onClick$={() => {
                 setSignInIntent({ autoLink: true });
                 nav("/identity/");
@@ -534,6 +693,7 @@ export default component$(() => {
             // below explains the situation.
             <div
               class="flex items-center gap-2"
+              data-testid="nav-profile"
               title={
                 linkState.value === "mismatch"
                   ? "From a previous Flowsta connection. Reconnect or disconnect via the banner below."
@@ -542,6 +702,7 @@ export default component$(() => {
             >
               {displayName.value && (
                 <span
+                  data-testid="nav-profile-name"
                   class={[
                     "text-sm",
                     linkState.value === "mismatch"
@@ -577,15 +738,16 @@ export default component$(() => {
               )}
             </div>
           ))}
+        </div>
       </header>
 
       <main class="flex-1 p-6">
         {!status.value ? (
-          <div class="flex items-center justify-center h-64">
+          <div class="flex items-center justify-center h-64" data-testid="nav-connecting">
             <div class="text-gray-400">Connecting...</div>
           </div>
         ) : !status.value.ready ? (
-          <div class="flex flex-col items-center justify-center h-64 gap-4">
+          <div class="flex flex-col items-center justify-center min-h-64 py-8 gap-4">
             {status.value.conductor_status.status === "error" ? (
               <>
                 <div class="w-12 h-12 rounded-full bg-red-900/40 flex items-center justify-center">
@@ -593,7 +755,7 @@ export default component$(() => {
                     <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
                 </div>
-                <div class="text-center max-w-md">
+                <div class="text-center max-w-md" data-testid="nav-connection-lost">
                   <h2 class="text-lg font-semibold text-white mb-1">Connection Lost</h2>
                   <p class="text-gray-400 text-sm mb-4">
                     {status.value.conductor_status.message}
@@ -608,10 +770,73 @@ export default component$(() => {
                   <p class="text-gray-600 text-xs mt-2">Reopen ProofPoll after closing to reconnect.</p>
                 </div>
               </>
+            ) : status.value.conductor_status.status === "restoring" ? (
+              <>
+                <div class="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
+                <div class="text-gray-300" data-testid="nav-restoring">
+                  Restoring your polls and votes from the network
+                </div>
+                {(status.value.conductor_status.missing ?? 0) === 0 && (
+                  <p class="text-gray-500 text-sm max-w-sm text-center">
+                    This device now uses your restored key. ProofPoll is fetching
+                    everything that key published from other ProofPoll users and
+                    the ProofPoll node, and opens when it has all of it.
+                  </p>
+                )}
+                {(status.value.conductor_status.missing ?? 0) > 0 && (
+                  <div class="flex flex-col items-center gap-3 max-w-sm" data-testid="nav-restoring-short">
+                    <p class="text-amber-300 text-sm text-center">
+                      {status.value.conductor_status.missing === 1
+                        ? "The last record your other device wrote has not reached the network yet."
+                        : `The last ${status.value.conductor_status.missing} records your other device wrote have not reached the network yet.`}
+                    </p>
+                    <p class="text-gray-400 text-sm text-center">
+                      Open ProofPoll on that device and leave it open for a few
+                      minutes, then press Try again here. If it was already
+                      open, close it and open it again first. If that device is
+                      gone, you can continue without
+                      {status.value.conductor_status.missing === 1 ? " it" : " them"}.
+                    </p>
+                    <div class="flex gap-3">
+                      <button
+                        data-testid="nav-restoring-go-on"
+                        onClick$={async () => {
+                          await invoke("restore_go_on");
+                        }}
+                        class="border border-gray-600 hover:border-gray-400 text-gray-200 px-5 py-2 rounded-full text-sm font-medium"
+                      >
+                        {status.value.conductor_status.missing === 1 ? "Continue without it" : "Continue without them"}
+                      </button>
+                      <button
+                        data-testid="nav-restoring-try-again"
+                        disabled={(status.value.conductor_status.retry_in_secs ?? 0) > 0}
+                        onClick$={async () => {
+                          await invoke("restore_try_again");
+                        }}
+                        class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:hover:bg-indigo-600 text-white px-5 py-2 rounded-full text-sm font-medium"
+                      >
+                        Try again
+                      </button>
+                    </div>
+                    {(status.value.conductor_status.retry_in_secs ?? 0) > 0 && (
+                      <p class="text-gray-500 text-xs text-center" data-testid="nav-restoring-retry-wait">
+                        {`You can try again in ${Math.ceil((status.value.conductor_status.retry_in_secs ?? 0) / 60)} min. Your other device needs that long to pass its records on.`}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {status.value.conductor_status.waited_secs >= 120 && (status.value.conductor_status.missing ?? 0) === 0 && (
+                  <p class="text-gray-500 text-xs max-w-sm text-center" data-testid="nav-restoring-slow">
+                    Still restoring after {Math.floor(status.value.conductor_status.waited_secs / 60)} minutes.
+                    It needs other ProofPoll users or the ProofPoll node to be
+                    reachable, and keeps trying. You can leave ProofPoll open.
+                  </p>
+                )}
+              </>
             ) : (
               <>
                 <div class="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
-                <div class="text-gray-400">
+                <div class="text-gray-400" data-testid="nav-starting">
                   {status.value.conductor_status.status === "starting"
                     ? status.value.conductor_status.message
                     : "Starting conductor..."}
@@ -625,13 +850,9 @@ export default component$(() => {
         ) : (
           <>
             {migration.value && !migrationDismissed.value && (
-              <div class="bg-indigo-900/30 border border-indigo-800/50 rounded-lg px-4 py-2 mb-4 flex items-center justify-between">
+              <div class="bg-indigo-900/30 border border-indigo-800/50 rounded-lg px-4 py-2 mb-4 flex items-center justify-between" data-testid="nav-migration-banner" data-polls={migration.value.polls_migrated.length}>
                 <div class="text-sm text-indigo-300">
-                  {migration.value.status === "InProgress" ? (
-                    <span>Migrating your data to v1.1... ({migration.value.polls_migrated.length} polls migrated)</span>
-                  ) : migration.value.votes_pending.length > 0 ? (
-                    <span>{migration.value.votes_pending.length} vote{migration.value.votes_pending.length !== 1 ? "s" : ""} waiting for poll authors to upgrade</span>
-                  ) : null}
+                  <span>Bringing your polls and votes over to this version... ({migration.value.polls_migrated.length} poll{migration.value.polls_migrated.length !== 1 ? "s" : ""} so far)</span>
                 </div>
                 <button
                   type="button"
@@ -652,7 +873,7 @@ export default component$(() => {
                 button: pressed by mistake it re-labels one identity's polls
                 and votes as another's. We never auto-revoke. */}
             {linkState.value === "mismatch" && (
-              <div class="bg-amber-900/30 border border-amber-800/50 rounded-lg px-4 py-3 mb-4">
+              <div class="bg-amber-900/30 border border-amber-800/50 rounded-lg px-4 py-3 mb-4" data-testid="nav-mismatch-banner">
                 <div class="flex items-start gap-3">
                   <svg
                     class="h-5 w-5 shrink-0 text-amber-400 mt-0.5"
@@ -709,7 +930,7 @@ export default component$(() => {
             {relinkPending.value &&
               linkState.value !== "linked" &&
               linkState.value !== "mismatch" && (
-                <div class="bg-indigo-900/30 border border-indigo-800/50 rounded-lg px-4 py-3 mb-4">
+                <div class="bg-indigo-900/30 border border-indigo-800/50 rounded-lg px-4 py-3 mb-4" data-testid="nav-relink-banner">
                   <p class="text-sm font-medium text-indigo-200">
                     Step 2: sign back in
                   </p>
@@ -730,6 +951,70 @@ export default component$(() => {
                 </div>
               )}
 
+            {/* The Vault no longer has this profile's link (or the link
+                needs a token the profile does not hold): signing in again
+                makes a new one. The mismatch banner outranks it, and it
+                stands in for the link banner below (the same sign-in
+                settles both). */}
+            {reconnectNeeded.value &&
+              (linkState.value === "linked" || linkState.value === "offline") && (
+                <div class="bg-indigo-900/30 border border-indigo-800/50 rounded-lg px-4 py-3 mb-4" data-testid="nav-reconnect-banner">
+                  <p class="text-sm font-medium text-indigo-200">
+                    Connect ProofPoll to your Vault again
+                  </p>
+                  <p class="mt-1 text-xs text-indigo-300/90">
+                    Your Vault no longer recognizes this ProofPoll's
+                    connection, so backups are on hold. Your polls and votes
+                    are unchanged. Connect again and approve it in your
+                    Vault.
+                  </p>
+                  {linkConfirmError.value && (
+                    <p class="mt-1 text-xs text-amber-300/90">
+                      {linkConfirmError.value}
+                    </p>
+                  )}
+                  <div class="mt-3">
+                    <button
+                      type="button"
+                      onClick$={handleConfirmLink}
+                      disabled={linkConfirming.value}
+                      data-testid="nav-reconnect-confirm"
+                      class="inline-flex items-center rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
+                    >
+                      {linkConfirming.value ? "Waiting for your Vault..." : "Connect again"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {linkNeeded.value && !reconnectNeeded.value && linkState.value === "linked" && (
+              <div class="bg-indigo-900/30 border border-indigo-800/50 rounded-lg px-4 py-3 mb-4" data-testid="nav-link-banner">
+                <p class="text-sm font-medium text-indigo-200">
+                  Confirm this device in your Vault
+                </p>
+                <p class="mt-1 text-xs text-indigo-300/90">
+                  Once, so other people can see that the polls and votes you
+                  make on this device are yours.
+                </p>
+                {linkConfirmError.value && (
+                  <p class="mt-1 text-xs text-amber-300/90">
+                    {linkConfirmError.value}
+                  </p>
+                )}
+                <div class="mt-3">
+                  <button
+                    type="button"
+                    onClick$={handleConfirmLink}
+                    disabled={linkConfirming.value}
+                    data-testid="nav-link-confirm"
+                    class="inline-flex items-center rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
+                  >
+                    {linkConfirming.value ? "Waiting for your Vault..." : "Confirm in Vault"}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <Slot />
           </>
         )}
@@ -743,6 +1028,7 @@ export default component$(() => {
         >
           <div
             class="bg-gray-900 border border-gray-700 rounded-xl p-8 max-w-sm w-full mx-4 text-center"
+            data-testid="nav-signin-dialog"
             onClick$={(e) => e.stopPropagation()}
           >
             <h2 class="text-lg font-semibold text-white mb-2">Sign in required</h2>
@@ -751,6 +1037,7 @@ export default component$(() => {
             </p>
             <button
               type="button"
+              data-testid="nav-signin-dialog-signin"
               onClick$={() => {
                 setSignInIntent({ autoLink: true, returnTo: "/create/" });
                 showSignIn.value = false;
@@ -768,6 +1055,7 @@ export default component$(() => {
             </button>
             <button
               type="button"
+              data-testid="nav-signin-dialog-cancel"
               onClick$={() => (showSignIn.value = false)}
               class="mt-4 text-sm text-gray-500 hover:text-gray-300 block mx-auto"
             >
@@ -777,6 +1065,79 @@ export default component$(() => {
         </div>
       )}
 
+      {/* The app's messages, one stack at the bottom right, each on a solid
+          panel so nothing behind shows through. Dialogs (z-50) cover it. */}
+      <div class="pointer-events-none fixed bottom-6 right-6 z-40 flex w-80 flex-col gap-3">
+      {/* Once after an update: what changed */}
+      {updatedFrom.value && (
+        <div data-testid="nav-updated" class="pointer-events-auto flex items-start gap-3 rounded-lg border border-indigo-500/40 bg-indigo-950 px-4 py-3 shadow-xl">
+          <div class="min-w-0 flex-1">
+            <p class="text-sm text-indigo-200">Updated to ProofPoll {updatedFrom.value.to}</p>
+            {updatedFrom.value.notes_url && (
+              <button
+                type="button"
+                class="mt-0.5 text-sm font-medium text-indigo-300 underline hover:text-indigo-200"
+                onClick$={async () => {
+                  const { open } = await import("@tauri-apps/plugin-shell");
+                  await open(updatedFrom.value!.notes_url);
+                }}
+              >
+                What changed
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss"
+            class="shrink-0 text-indigo-300 hover:text-white"
+            onClick$={async () => {
+              updatedFrom.value = null;
+              await invoke("dismiss_updated").catch(() => {});
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* "Restart to update" under way: what happens next */}
+      {updateReady.value && updateStage.value && (
+        <div
+          class={`pointer-events-auto flex items-start gap-2.5 rounded-lg border px-4 py-3 shadow-xl ${
+            updateStage.value === "failed" ? "border-red-500/40 bg-red-950" : "border-indigo-500/40 bg-gray-800"
+          }`}
+        >
+          {updateStage.value !== "failed" && (
+            <div class="mt-0.5 h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
+          )}
+          <div class="min-w-0 flex-1">
+            {updateStage.value === "password" ? (
+              <>
+                <p class="text-sm text-gray-100">Installing ProofPoll {updateReady.value.version}</p>
+                <p class="mt-0.5 text-xs text-gray-400">Your computer asks for your password to install it. Then ProofPoll closes and opens again.</p>
+              </>
+            ) : updateStage.value === "installing" ? (
+              <>
+                <p class="text-sm text-gray-100">Installing ProofPoll {updateReady.value.version}</p>
+                <p class="mt-0.5 text-xs text-gray-400">Then ProofPoll closes and opens again.</p>
+              </>
+            ) : updateStage.value === "restarting" ? (
+              <p class="text-sm text-gray-100">Installed. ProofPoll is closing and opening again.</p>
+            ) : (
+              <>
+                <p class="text-sm text-red-200">ProofPoll {updateReady.value.version} was not installed</p>
+                <p class="mt-0.5 text-xs text-gray-400">Nothing changed. Press Restart to update to try again.</p>
+              </>
+            )}
+          </div>
+          {updateStage.value === "failed" && (
+            <button type="button" aria-label="Dismiss" class="shrink-0 text-gray-400 hover:text-white" onClick$={() => (updateStage.value = null)}>
+              ×
+            </button>
+          )}
+        </div>
+      )}
+      </div>
     </div>
   );
 });

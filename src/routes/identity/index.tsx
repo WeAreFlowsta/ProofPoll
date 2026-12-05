@@ -1,18 +1,20 @@
 import { component$, useContext, useSignal, useVisibleTask$, $ } from "@builder.io/qwik";
 import { useNavigate } from "@builder.io/qwik-city";
 import { invoke } from "@tauri-apps/api/core";
-import { getVersion } from "@tauri-apps/api/app";
 import { linkedContext, linkStateContext, displayNameContext, profilePictureContext } from "~/lib/context";
 import { sanitizeImageSrc } from "~/lib/sanitize";
-import { readAndClearSignInIntent } from "~/lib/signin";
+import { CLIENT_ID, readAndClearSignInIntent, vaultLinkOptions } from "~/lib/signin";
+import { disconnectFromVault, disconnectNotice, signInWithVault } from "~/lib/vault-link";
+import { vaultRefusalMessage } from "~/lib/errors";
 import { focusSelf } from "~/lib/window";
+import { SettingsTabs } from "~/components/settings-tabs/settings-tabs";
 import { getLastBackupOutcome, type BackupOutcome } from "~/lib/backup";
 import {
   getLinkedAgents,
   getIdentityLink,
-  commitIdentityLink,
   revokeIdentityLink,
   saveProfileCache,
+  getEscrowedSeed,
   getSeedEscrowState,
   adoptEscrowedSeed,
   rekeyDeviceAgent,
@@ -78,26 +80,18 @@ export default component$(() => {
   const seedError = useSignal<string | null>(null);
   const seedDismissed = useSignal(false);
   const backupOutcome = useSignal<BackupOutcome | null>(null);
-  const appVersion = useSignal<string | null>(null);
 
-  // Fetch the escrowed seed from the Vault backup (from the WEBVIEW - the
-  // Vault authorizes backup reads by Origin) and compare against this
-  // install's seed. A failed backup read never invents "synced": the
-  // comparison still runs for the local half (legacy detection) and the
-  // panel says the backup couldn't be checked.
+  // Read the seed escrowed in the Vault backup (the Rust side reads it, the
+  // way its backup gate does) and compare it against this install's seed.
+  // A failed backup read never invents "synced": the comparison still runs
+  // for the local half (legacy detection) and the panel says the backup
+  // couldn't be checked.
   const loadSeedState = $(async () => {
     seedError.value = null;
     escrowCheckFailed.value = false;
     let escrowed: string | null = null;
     try {
-      const { retrieveFromVault } = await import("@flowsta/holochain");
-      const res = await retrieveFromVault({
-        clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
-      });
-      const keys = (res?.data as { app_keys?: { device_seed_hex?: unknown } } | undefined)
-        ?.app_keys;
-      escrowed =
-        typeof keys?.device_seed_hex === "string" ? keys.device_seed_hex : null;
+      escrowed = await getEscrowedSeed(CLIENT_ID);
     } catch {
       escrowCheckFailed.value = true;
     }
@@ -114,7 +108,7 @@ export default component$(() => {
     seedBusy.value = true;
     seedError.value = null;
     try {
-      await adoptEscrowedSeed(escrowedHex.value);
+      await adoptEscrowedSeed(escrowedHex.value, CLIENT_ID);
       // On success the app restarts (dev builds exit instead).
     } catch (e: any) {
       seedError.value = e.message || String(e);
@@ -178,8 +172,9 @@ export default component$(() => {
       try {
         const { getFlowstaLinkStatus } = await import("@flowsta/holochain");
         const result = await getFlowstaLinkStatus({
-          clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
+          clientId: CLIENT_ID,
           localAgentPubKey: pubKey,
+          ...(await vaultLinkOptions()),
         });
         if (result.state === "linked") return "linked";
         if (result.state === "offline") return "offline";
@@ -190,6 +185,56 @@ export default component$(() => {
     },
   );
 
+  // Sign in with Flowsta: the person approves the link in their Vault, it
+  // is written to the network, and the profile keeps the link's token
+  // (`signInWithVault`). The button and the auto-link both come here.
+  const linkIdentity = $(async () => {
+    if (!agentKey.value) return;
+    error.value = null;
+    success.value = null;
+    linking.value = true;
+
+    try {
+      const vaultKey = await signInWithVault(agentKey.value);
+      if (!vaultKey) {
+        error.value = "Identity linking was not completed";
+        return;
+      }
+
+      linkedVaultKey.value = vaultKey;
+      hasLocalLink.value = true;
+      linkStateCtx.value = "linked";
+      linkedCtx.value = true;
+      await fetchVaultProfile();
+      void loadSeedState();
+      success.value = "Signed in successfully!";
+      await focusSelf();
+      const target = safeReturnTo.value;
+      if (target) {
+        setTimeout(() => nav(target), 1000);
+      }
+    } catch (e: any) {
+      const msg = e.message || String(e);
+      const refused = vaultRefusalMessage(e);
+      if (refused) {
+        error.value = refused;
+      } else if (msg.includes("VaultNotFound") || msg.includes("ECONNREFUSED")) {
+        // Vault isn't running. Best-effort: try to open it for the user.
+        void invoke("launch_vault").catch(() => {});
+        error.value =
+          "Flowsta Vault isn't running, so it's opening now. Once it's ready, click Sign in with Flowsta again.";
+      } else if (msg.includes("VaultLocked")) {
+        error.value = "Flowsta Vault is locked. Please unlock it first.";
+      } else if (msg.includes("UserDenied") || msg.includes("denied")) {
+        error.value = "You declined the link request in Flowsta Vault.";
+      } else {
+        error.value = msg;
+      }
+    } finally {
+      linking.value = false;
+    }
+  });
+
   useVisibleTask$(async ({ cleanup }) => {
     // Pull autoLink + returnTo from sessionStorage (set by the caller
     // before nav). See ~/lib/signin.ts.
@@ -199,8 +244,10 @@ export default component$(() => {
     try {
       const status = await invoke<{
         agent_pub_key: string | null;
+        agent_pub_key_07?: string | null;
       }>("get_app_status");
-      agentKey.value = status.agent_pub_key;
+      // The key the active network runs as: the link is made for it.
+      agentKey.value = status.agent_pub_key_07 ?? status.agent_pub_key;
 
       // Check if already linked on DHT, then ask Vault for the canonical
       // state. We never auto-revoke from here — the layout banner gives the
@@ -210,7 +257,8 @@ export default component$(() => {
         const linked = await getLinkedAgents(status.agent_pub_key);
         if (linked.length > 0) {
           linkedVaultKey.value = linked[0];
-          const vaultState = await fetchVaultLinkState(status.agent_pub_key);
+          // The Vault's link is of the key the active network runs as.
+          const vaultState = await fetchVaultLinkState(status.agent_pub_key_07 ?? status.agent_pub_key);
           if (vaultState !== "mismatch" && !displayName.value) {
             await fetchVaultProfile();
           }
@@ -233,51 +281,7 @@ export default component$(() => {
     // step 2 of the restore IS this sign-in.
     if (autoLink.value && !hasLocalLink.value && agentKey.value) {
       autoLink.value = false;
-      linking.value = true;
-      try {
-        const { linkFlowstaIdentity } = await import("@flowsta/holochain");
-        const result = await linkFlowstaIdentity({
-          appName: "ProofPoll",
-          clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
-          localAgentPubKey: agentKey.value,
-        });
-        if (!result.success) {
-          error.value = "Identity linking was not completed";
-        } else {
-          await commitIdentityLink(
-            result.payload.vaultAgentPubKey,
-            result.payload.vaultSignature,
-          );
-          linkedVaultKey.value = result.payload.vaultAgentPubKey;
-          hasLocalLink.value = true;
-          linkStateCtx.value = "linked";
-          linkedCtx.value = true;
-          await fetchVaultProfile();
-          void loadSeedState();
-          success.value = "Signed in successfully!";
-          await focusSelf();
-          const target = safeReturnTo.value;
-          if (target) {
-            setTimeout(() => nav(target), 1000);
-          }
-        }
-      } catch (e: any) {
-        const msg = e.message || String(e);
-        if (msg.includes("VaultNotFound") || msg.includes("ECONNREFUSED")) {
-          // Vault isn't running. Best-effort: try to open it for the user.
-          void invoke("launch_vault").catch(() => {});
-          error.value =
-            "Flowsta Vault isn't running — opening it now. Once it's ready, click Sign in with Flowsta again.";
-        } else if (msg.includes("VaultLocked")) {
-          error.value = "Flowsta Vault is locked. Please unlock it first.";
-        } else if (msg.includes("UserDenied") || msg.includes("denied")) {
-          error.value = "You declined the link request in Flowsta Vault.";
-        } else {
-          error.value = msg;
-        }
-      } finally {
-        linking.value = false;
-      }
+      await linkIdentity();
     } else if (autoLink.value && hasLocalLink.value) {
       // A stale link exists - the auto-link intent used to be dropped here
       // with no message at all, leaving "Connect with current account" a
@@ -292,7 +296,6 @@ export default component$(() => {
     // The last backup outcome is kept by the Rust side; re-read it every
     // 15 s so a backup that lands while this page is open shows up.
     backupOutcome.value = await getLastBackupOutcome();
-    appVersion.value = await getVersion().catch(() => null);
     const outcomeTimer = setInterval(() => {
       void getLastBackupOutcome().then((o) => (backupOutcome.value = o));
     }, 15_000);
@@ -301,104 +304,19 @@ export default component$(() => {
     cleanup(() => clearInterval(outcomeTimer));
   });
 
-  const linkIdentity = $(async () => {
-    if (!agentKey.value) return;
-    error.value = null;
-    success.value = null;
-    linking.value = true;
-
-    try {
-      const { linkFlowstaIdentity } = await import("@flowsta/holochain");
-
-      const result = await linkFlowstaIdentity({
-        appName: "ProofPoll",
-        clientId: import.meta.env.VITE_FLOWSTA_CLIENT_ID,
-        localAgentPubKey: agentKey.value,
-      });
-
-      if (!result.success) {
-        error.value = "Identity linking was not completed";
-        return;
-      }
-
-      await commitIdentityLink(
-        result.payload.vaultAgentPubKey,
-        result.payload.vaultSignature,
-      );
-
-      linkedVaultKey.value = result.payload.vaultAgentPubKey;
-      hasLocalLink.value = true;
-      linkStateCtx.value = "linked";
-      linkedCtx.value = true;
-      await fetchVaultProfile();
-      void loadSeedState();
-      success.value = "Signed in successfully!";
-      await focusSelf();
-      const target = safeReturnTo.value;
-      if (target) {
-        setTimeout(() => nav(target), 1000);
-      }
-    } catch (e: any) {
-      const msg = e.message || String(e);
-      if (msg.includes("VaultNotFound") || msg.includes("ECONNREFUSED")) {
-        // Vault isn't running. Best-effort: try to open it for the user.
-        void invoke("launch_vault").catch(() => {});
-        error.value =
-          "Flowsta Vault isn't running — opening it now. Once it's ready, click Sign in with Flowsta again.";
-      } else if (msg.includes("VaultLocked")) {
-        error.value = "Flowsta Vault is locked. Please unlock it first.";
-      } else if (msg.includes("UserDenied") || msg.includes("denied")) {
-        error.value = "You declined the link request in Flowsta Vault.";
-      } else {
-        error.value = msg;
-      }
-    } finally {
-      linking.value = false;
-    }
-  });
-
+  // Disconnect, in this order: the link is revoked on the network and
+  // deleted here (that is what ends the sign-in; if it fails, nothing else
+  // happens), then the Vault is told and its answer waited for, and the
+  // notice says what the Vault did.
   const unlinkIdentity = $(async () => {
     error.value = null;
     success.value = null;
     unlinking.value = true;
 
     try {
+      const vaultKey = linkedVaultKey.value;
       await revokeIdentityLink();
-      // Tell the Vault to drop its side of the link too. From the webview
-      // (not Rust) so the request carries this app's Origin header - the
-      // Vault attributes and authorizes the revocation by it. Best-effort:
-      // the local revocation above is what ends authority.
-      try {
-        const vault = await invoke<VaultProbeLite | null>("probe_vault").catch(
-          () => null,
-        );
-        // Name the identity this link belongs to. A Vault holds several
-        // identities and answers an unnamed request as whichever is open;
-        // if another one is open right now, leave the Vault's entry alone
-        // rather than touch the wrong identity (P3).
-        const wrongIdentity =
-          !!vault?.agent_pub_key &&
-          !!linkedVaultKey.value &&
-          vault.agent_pub_key !== linkedVaultKey.value;
-        if (vault && !wrongIdentity) {
-          await fetch(`${vault.url}/revoke-identity`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              app_name: "ProofPoll",
-              app_agent_pub_key: agentKey.value,
-              expected_identity: linkedVaultKey.value,
-            }),
-            signal: AbortSignal.timeout(3000),
-          });
-        } else if (wrongIdentity) {
-          console.info(
-            "[ProofPoll] Vault has a different identity open; its ProofPoll entry stays until that identity is opened and ProofPoll disconnected there.",
-          );
-        }
-      } catch {
-        // Vault not running - its stale entry is cosmetic
-      }
+      const outcome = await disconnectFromVault(agentKey.value, vaultKey);
       linkedVaultKey.value = null;
       hasLocalLink.value = false;
       seedReport.value = null;
@@ -407,7 +325,7 @@ export default component$(() => {
       displayName.value = null;
       profilePicture.value = null;
       confirmUnlink.value = false;
-      success.value = "Flowsta account disconnected.";
+      success.value = disconnectNotice(outcome);
     } catch (e: any) {
       error.value = e.message || String(e);
     } finally {
@@ -417,10 +335,10 @@ export default component$(() => {
 
   return (
     <div class="max-w-xl mx-auto">
-      <h1 class="text-2xl font-bold mb-6">Identity</h1>
+      <SettingsTabs />
 
       {loading.value ? (
-        <div class="flex flex-col items-center justify-center py-16 gap-4">
+        <div class="flex flex-col items-center justify-center py-16 gap-4" data-testid="identity-loading">
           <div class="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
           <p class="text-gray-400">Getting your identity ready...</p>
           <p class="text-gray-500 text-sm max-w-xs text-center">
@@ -430,7 +348,7 @@ export default component$(() => {
         </div>
       ) : linkedVaultKey.value && hasLocalLink.value ? (
         /* ── Linked state ── */
-        <div class="space-y-6">
+        <div class="space-y-6" data-testid="identity-linked">
           {/* Profile card */}
           <div class="bg-gray-900 border border-gray-800 rounded-lg p-6">
             <div class="flex items-center gap-4 mb-4">
@@ -448,7 +366,7 @@ export default component$(() => {
                 </div>
               )}
               <div>
-                <p class="text-white font-medium text-lg">
+                <p class="text-white font-medium text-lg" data-testid="identity-display-name">
                   {displayName.value || "Flowsta Account"}
                 </p>
                 <div class="flex items-center gap-1.5 mt-0.5">
@@ -465,13 +383,13 @@ export default component$(() => {
 
           {/* Status messages */}
           {error.value && (
-            <div class="bg-red-900/50 border border-red-700 text-red-300 px-4 py-2 rounded-lg text-sm">
+            <div class="bg-red-900/50 border border-red-700 text-red-300 px-4 py-2 rounded-lg text-sm" data-testid="identity-error">
               {error.value}
             </div>
           )}
 
           {success.value && (
-            <div class="bg-green-900/20 border border-green-800 text-green-300 px-4 py-2 rounded-lg text-sm">
+            <div class="bg-green-900/20 border border-green-800 text-green-300 px-4 py-2 rounded-lg text-sm" data-testid="identity-success">
               {success.value}
             </div>
           )}
@@ -479,7 +397,7 @@ export default component$(() => {
           {/* ── Backups & recovery: the agent-seed escrow story ──
               One panel, one voice at a time: restore conflict outranks the
               legacy re-key offer outranks the synced checkmark. */}
-          <div class="bg-gray-900 border border-gray-800 rounded-lg p-6">
+          <div class="bg-gray-900 border border-gray-800 rounded-lg p-6" data-testid="identity-backups">
             <h2 class="text-sm font-semibold text-white mb-1">
               Backups &amp; recovery
             </h2>
@@ -498,7 +416,9 @@ export default component$(() => {
                 {backupOutcome.value.ok
                   ? `Last backup saved ${formatWhen(backupOutcome.value.at)}${
                       backupOutcome.value.bytes
-                        ? ` (${Math.round(backupOutcome.value.bytes / 1024)} KB)`
+                        ? backupOutcome.value.bytes < 1024
+                          ? " (under 1 KB)"
+                          : ` (${Math.round(backupOutcome.value.bytes / 1024)} KB)`
                         : ""
                     }.`
                   : `Last backup attempt ${formatWhen(backupOutcome.value.at)}: ${backupOutcome.value.message}`}
@@ -668,6 +588,7 @@ export default component$(() => {
             {!confirmUnlink.value ? (
               <button
                 type="button"
+                data-testid="identity-disconnect"
                 onClick$={() => (confirmUnlink.value = true)}
                 class="text-sm text-gray-500 hover:text-gray-300"
               >
@@ -681,6 +602,7 @@ export default component$(() => {
                 <div class="flex gap-2">
                   <button
                     type="button"
+                    data-testid="identity-disconnect-confirm"
                     onClick$={unlinkIdentity}
                     disabled={unlinking.value}
                     class="bg-red-700 hover:bg-red-600 disabled:opacity-50 text-white font-medium px-4 py-2 rounded-full text-sm"
@@ -703,6 +625,7 @@ export default component$(() => {
           <div>
             <button
               type="button"
+              data-testid="identity-details-toggle"
               onClick$={() => (showDetails.value = !showDetails.value)}
               class="text-xs text-gray-500 hover:text-gray-400 flex items-center gap-1"
             >
@@ -715,13 +638,13 @@ export default component$(() => {
               <div class="mt-2 bg-gray-900 border border-gray-800 rounded-lg p-4 space-y-3">
                 <div>
                   <p class="text-xs text-gray-500 mb-1">ProofPoll agent key</p>
-                  <p class="font-mono text-xs text-gray-400 break-all">
+                  <p class="font-mono text-xs text-gray-400 break-all" data-testid="identity-agent-key">
                     {agentKey.value}
                   </p>
                 </div>
                 <div>
                   <p class="text-xs text-gray-500 mb-1">Linked Vault key</p>
-                  <p class="font-mono text-xs text-gray-400 break-all">
+                  <p class="font-mono text-xs text-gray-400 break-all" data-testid="identity-vault-key">
                     {linkedVaultKey.value}
                   </p>
                 </div>
@@ -731,19 +654,19 @@ export default component$(() => {
         </div>
       ) : (
         /* ── Not linked state ── */
-        <div class="space-y-6">
+        <div class="space-y-6" data-testid="identity-signed-out">
           <div class="bg-gray-900 border border-gray-800 rounded-lg p-6 text-center">
             <h2 class="text-lg font-semibold text-white mb-2">
               Connect your Flowsta account
             </h2>
             <p class="text-sm text-gray-400 mb-6 max-w-sm mx-auto">
               Signing in proves you're a real person, so each person gets one
-              vote — even if they have multiple devices.
+              vote, even if they have multiple devices.
             </p>
 
             {/* Status messages */}
             {error.value && (
-              <div class="bg-red-900/50 border border-red-700 text-red-300 px-4 py-2 rounded-lg text-sm mb-4 text-left">
+              <div class="bg-red-900/50 border border-red-700 text-red-300 px-4 py-2 rounded-lg text-sm mb-4 text-left" data-testid="identity-error">
                 {error.value}
                 {error.value.includes("not running") && (
                   <p class="mt-2 text-gray-400">
@@ -761,13 +684,14 @@ export default component$(() => {
             )}
 
             {success.value && (
-              <div class="bg-green-900/20 border border-green-800 text-green-300 px-4 py-2 rounded-lg text-sm mb-4">
+              <div class="bg-green-900/20 border border-green-800 text-green-300 px-4 py-2 rounded-lg text-sm mb-4" data-testid="identity-success">
                 {success.value}
               </div>
             )}
 
             <button
               type="button"
+              data-testid="identity-signin"
               onClick$={linkIdentity}
               disabled={linking.value || !agentKey.value}
               class="disabled:opacity-50 inline-block"
@@ -787,7 +711,7 @@ export default component$(() => {
               )}
             </button>
             {linking.value && (
-              <p class="text-sm text-indigo-300 mt-3">
+              <p class="text-sm text-indigo-300 mt-3" data-testid="identity-connecting">
                 Check your Flowsta Vault app to approve the connection.
               </p>
             )}
@@ -808,6 +732,7 @@ export default component$(() => {
           <div>
             <button
               type="button"
+              data-testid="identity-details-toggle"
               onClick$={() => (showDetails.value = !showDetails.value)}
               class="text-xs text-gray-500 hover:text-gray-400 flex items-center gap-1"
             >
@@ -825,11 +750,6 @@ export default component$(() => {
               </div>
             )}
           </div>
-          {/* Which build this is - a tester on a beta and a tester on the
-              release otherwise look identical (asked for 2026-10-25). */}
-          <p class="mt-6 text-xs text-gray-600">
-            ProofPoll {appVersion.value ?? ""}
-          </p>
         </div>
       )}
     </div>

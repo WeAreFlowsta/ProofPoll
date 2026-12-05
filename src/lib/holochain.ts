@@ -34,19 +34,25 @@ export interface Poll {
   poll_type: PollType | null;
 }
 
+/** The ProofPoll network a poll lives on. */
+export type DnaVersion = "1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5";
+
 export interface PollListItem {
   hash: string;
   poll: Poll;
   author: string;
   /** Which DHT this poll lives on. Pass back to castVote and getPollVotes. */
-  dna_version: "1.0" | "1.1" | "1.2" | "1.3" | "1.4";
+  dna_version: DnaVersion;
 }
 
 export interface PollDetail {
+  /** The poll this is: the hash asked for, or the copy on the active
+   *  network an older hash opens. Use it for votes, flags and delete. */
+  hash: string;
   poll: Poll;
   author: string;
   /** Which DHT this poll lives on. Pass back to castVote and getPollVotes. */
-  dna_version: "1.0" | "1.1" | "1.2" | "1.3" | "1.4";
+  dna_version: DnaVersion;
 }
 
 export interface VoteData {
@@ -106,7 +112,7 @@ export async function deletePoll(actionHash: string): Promise<string> {
 export async function castVote(
   pollActionHash: string,
   optionIndex: number,
-  dnaVersion: "1.0" | "1.1" | "1.2" | "1.3" | "1.4",
+  dnaVersion: DnaVersion,
   pollType?: PollType,
 ): Promise<string> {
   return backedUp(
@@ -121,7 +127,7 @@ export async function castVote(
 
 export async function getPollVotes(
   pollActionHash: string,
-  dnaVersion: "1.0" | "1.1" | "1.2" | "1.3" | "1.4",
+  dnaVersion: DnaVersion,
 ): Promise<VoteData[]> {
   return invoke<VoteData[]>("get_poll_votes", {
     pollActionHash,
@@ -182,6 +188,19 @@ export async function getLinkedAgents(
   });
 }
 
+/**
+ * Whether the active network (v1.5) links this key to the identity this
+ * install is signed in with, by a link made there or one carried there for
+ * this key. Rejects while that network does not answer.
+ */
+export async function identityLinkedOnActive(
+  agentPubKey: string,
+): Promise<boolean> {
+  return invoke<boolean>("identity_linked_on_active", {
+    agentPubKey,
+  });
+}
+
 export async function getIdentityLink(): Promise<IdentityLinkData | null> {
   return invoke<IdentityLinkData | null>("get_identity_link");
 }
@@ -238,11 +257,19 @@ export interface SeedEscrowReport {
 }
 
 /**
- * Compare the seed escrowed in the Vault backup against this install's.
- * The escrowed hex comes from `retrieveFromVault(...).data.app_keys` -
- * fetched HERE in the webview because the Vault authorizes backup reads by
- * the caller's Origin header. Pass null when the backup is absent or
- * carries no seed.
+ * The seed escrowed in the person's Vault backup of this app, or null when
+ * the Vault holds no backup or one without a seed. The Rust side reads it,
+ * the same way its backup gate and the restore do, so the Identity page
+ * and the gate always judge the same backup. Rejects when the Vault is not
+ * open as the identity signed in here, or the backup cannot be read.
+ */
+export async function getEscrowedSeed(clientId: string): Promise<string | null> {
+  return invoke<string | null>("get_escrowed_seed", { clientId });
+}
+
+/**
+ * Compare the seed escrowed in the Vault backup (`getEscrowedSeed`) against
+ * this install's. Pass null when the backup is absent or carries no seed.
  */
 export async function getSeedEscrowState(
   escrowedSeedHex: string | null,
@@ -254,13 +281,16 @@ export async function getSeedEscrowState(
 
 /**
  * Step 1 of the restore story: adopt the escrowed seed so this device
- * continues as the SAME agent. Restarts the app on success (this promise
+ * continues as the SAME agent. The Rust side reads the backup again (with
+ * this app's client id) to see whether the key's chain must be rebuilt from
+ * the network at the next start. Restarts the app on success (this promise
  * only settles on failure, or in dev builds where the app exits instead).
  */
-export async function adoptEscrowedSeed(seedHex: string): Promise<void> {
+export async function adoptEscrowedSeed(seedHex: string, clientId: string): Promise<void> {
   return invoke<void>("adopt_escrowed_seed", {
     seedHex,
     acceptDataLoss: true,
+    clientId,
   });
 }
 
@@ -282,21 +312,24 @@ export interface FlagData {
   author: string;
 }
 
+// Flags live on the poll's own network: pass the poll's dna_version.
 export async function flagPoll(
   pollActionHash: string,
   reason: FlagReason,
+  dnaVersion: string,
 ): Promise<string> {
-  return backedUp(invoke<string>("flag_poll", { pollActionHash, reason }));
+  return backedUp(invoke<string>("flag_poll", { pollActionHash, reason, dnaVersion }));
 }
 
 export async function getPollFlags(
   pollActionHash: string,
+  dnaVersion: string,
 ): Promise<FlagData[]> {
-  return invoke<FlagData[]>("get_poll_flags", { pollActionHash });
+  return invoke<FlagData[]>("get_poll_flags", { pollActionHash, dnaVersion });
 }
 
-export async function removeFlag(flagActionHash: string): Promise<string> {
-  return backedUp(invoke<string>("remove_flag", { flagActionHash }));
+export async function removeFlag(flagActionHash: string, dnaVersion: string): Promise<string> {
+  return backedUp(invoke<string>("remove_flag", { flagActionHash, dnaVersion }));
 }
 
 export async function getFlagThreshold(): Promise<number> {
@@ -309,10 +342,11 @@ export interface MigrationState {
   status: "NotStarted" | "InProgress" | "Complete" | { Error: string };
   polls_migrated: { old_hash: string; new_hash: string; title: string }[];
   votes_pending: {
-    v1_0_poll_hash: string;
+    source_poll_hash: string;
     option_index: number;
     poll_title: string;
     retry_count: number;
+    closes_at?: number | null;
   }[];
   votes_migrated: {
     old_poll_hash: string;
@@ -323,10 +357,6 @@ export interface MigrationState {
 
 export async function getMigrationStatus(): Promise<MigrationState> {
   return invoke<MigrationState>("get_migration_status");
-}
-
-export async function abandonPendingVotes(): Promise<void> {
-  return invoke<void>("abandon_pending_votes");
 }
 
 // ── Encrypted entries (v1.3) ──────────────────────────────────────────

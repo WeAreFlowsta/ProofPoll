@@ -13,13 +13,15 @@
 // covered automatically. Per-command scheduling is how backup freshness
 // drifts; keep new writes on the wrapper pattern.
 import { invoke } from "@tauri-apps/api/core";
+import { vaultRefusalMessage } from "./errors";
+import { CLIENT_ID, vaultLinkOptions } from "./signin";
 
 const DEBOUNCE_MS = 30_000;
 
 /**
  * Tell the Rust side what a backup attempt did. It writes proofpoll.log and
- * keeps the last outcome for the Identity page - the console alone left a
- * stale backup date unexplained (Windows, 2026-10-25). Fire and forget.
+ * keeps the last outcome for the Identity page, so a stale backup date has
+ * an explanation outside the console. Fire and forget.
  */
 export function reportBackupOutcome(
   ok: boolean,
@@ -83,7 +85,7 @@ async function runBackup() {
   }
   inFlight = true;
   try {
-    const clientId = import.meta.env.VITE_FLOWSTA_CLIENT_ID;
+    const clientId = CLIENT_ID;
     // The Rust side gates this payload twice: identity match, and the
     // escrow guard (never overwrite a backup escrowing a foreign seed).
     const payload = await invoke("build_canonical_backup", { clientId });
@@ -92,7 +94,8 @@ async function runBackup() {
     );
     // Same empty-payload guard startAutoBackup applies internally - posting
     // directly with backupToVault means running it ourselves.
-    if (await wouldOverwriteNonEmptyBackup({ clientId }, payload)) {
+    const pin = await vaultLinkOptions();
+    if (await wouldOverwriteNonEmptyBackup({ clientId, ...pin }, payload)) {
       console.warn("[ProofPoll] write-triggered backup skipped: empty payload");
       reportBackupOutcome(
         false,
@@ -101,15 +104,16 @@ async function runBackup() {
       return;
     }
     const result = await backupToVault(
-      { clientId, appName: "ProofPoll" },
+      { clientId, appName: "ProofPoll", ...pin },
       payload,
     );
     console.log(`[ProofPoll] Vault backup after write: ${result.dataSize} bytes`);
     reportBackupOutcome(true, "saved", result.dataSize);
   } catch (e: any) {
     // Held or failed backups are a skip, not a failure - the hourly
-    // auto-backup and the next write both retry.
-    const message = e?.message ?? String(e);
+    // auto-backup and the next write both retry. A refusal about this
+    // app's connection is said in ProofPoll's words.
+    const message = vaultRefusalMessage(e) ?? e?.message ?? String(e);
     console.warn("[ProofPoll] write-triggered backup skipped:", message);
     reportBackupOutcome(false, message);
   } finally {
