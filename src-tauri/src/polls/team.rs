@@ -352,7 +352,12 @@ pub(crate) async fn team_vote_in(state: &Arc<AppState>, team: &str, poll: &str, 
             return Err("Your role in this team does not vote in its polls.".into());
         }
     }
-    let input = CastVoteInput { poll_action_hash: crate::hc::action_hash(poll)?, option_index, display_name: None, profile_picture: None };
+    // A team's polls are public ones: a vote carries the name the person
+    // goes by, as the profile this app keeps from their Vault has it.
+    let profile = load_cached_profile(&state.data_dir);
+    let display_name = profile.as_ref().and_then(|p| p.display_name.clone()).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "A team member".to_string());
+    let profile_picture = profile.and_then(|p| p.profile_picture);
+    let input = CastVoteInput { poll_action_hash: crate::hc::action_hash(poll)?, option_index, display_name: Some(display_name), profile_picture };
     let made = call_zome(&open.client, POLLS_ZOME, "cast_vote", crate::hc::encode(&input)?).await?;
     let hash: ActionHash = crate::hc::decode(&made)?;
     Ok(hash.to_string())

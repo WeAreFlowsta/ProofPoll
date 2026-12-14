@@ -47,10 +47,10 @@ rm -rf "$HOME/.local/share/proofpoll-test-pp-ta" "$HOME/.local/share/proofpoll-t
 
 # 1. Two Vault test instances, one after the other so each port is known.
 BEFORE="$(answering)"
-(cd "$VAULT_REPO" && exec dbus-run-session -- scripts/run-test-instance.sh pp-tva) > "$LOGS/vault-a.log" 2>&1 &
+(cd "$VAULT_REPO" && NO_AT_BRIDGE=1 dbus-run-session -- scripts/run-test-instance.sh pp-tva; echo "== this Vault ended with status $? at $(date -u +%H:%M:%S)") > "$LOGS/vault-a.log" 2>&1 &
 VA=""; for i in $(seq 1 40); do for p in $(answering); do case " $BEFORE " in *" $p "*) ;; *) VA=$p;; esac; done; [ -n "$VA" ] && break; sleep 3; done
 [ -n "$VA" ] || { echo "the first Vault test instance never answered"; exit 1; }
-(cd "$VAULT_REPO" && exec dbus-run-session -- scripts/run-test-instance.sh pp-tvb) > "$LOGS/vault-b.log" 2>&1 &
+(cd "$VAULT_REPO" && NO_AT_BRIDGE=1 dbus-run-session -- scripts/run-test-instance.sh pp-tvb; echo "== this Vault ended with status $? at $(date -u +%H:%M:%S)") > "$LOGS/vault-b.log" 2>&1 &
 VB=""; for i in $(seq 1 40); do for p in $(answering); do case " $BEFORE $VA " in *" $p "*) ;; *) VB=$p;; esac; done; [ -n "$VB" ] && break; sleep 3; done
 [ -n "$VB" ] || { echo "the second Vault test instance never answered"; exit 1; }
 echo "== Vault test instances on $VA and $VB"
