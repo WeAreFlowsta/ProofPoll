@@ -398,17 +398,29 @@ pub(crate) async fn team_votes_in(state: &Arc<AppState>, team: &str, poll: &str)
     let answers = checked(team, &identities).await?;
     let vote = power(&open.app, VOTE);
     let mut out = TeamVotes { votes: Vec::new(), set_aside: 0 };
-    let mut counted = std::collections::HashSet::<String>::new();
+    let mut cast: Vec<(&crate::hc::RecordView, Vote)> = Vec::new();
     for record in &records {
-        let Ok(cast) = decode_entry::<Vote>(record) else { continue };
-        let counts = identities.get(&record.author).filter(|did| answers.iter().any(|answer| answer.is_person(did) && answer.can(did, &vote)));
-        match counts {
-            // One vote for each person, whichever of their keys cast it: the first stands.
-            Some(did) if counted.insert(did.clone()) => out.votes.push(TeamVote { hash: record.action_hash.clone(), option_index: cast.option_index, voter: record.author.clone(), voter_identity: did.clone() }),
+        if let Ok(vote) = decode_entry::<Vote>(record) {
+            cast.push((record, vote));
+        }
+    }
+    let by: Vec<Option<&String>> = cast.iter().map(|(record, _)| identities.get(&record.author)).collect();
+    for (((record, cast), did), counts) in cast.iter().zip(&by).zip(counting(&by, &answers, &vote)) {
+        match did {
+            Some(did) if counts => out.votes.push(TeamVote { hash: record.action_hash.clone(), option_index: cast.option_index, voter: record.author.clone(), voter_identity: (*did).clone() }),
             _ => out.set_aside += 1,
         }
     }
     Ok(out)
+}
+
+/// Which votes count, in the order cast: one for each person the team lets
+/// vote, whichever of their keys cast it, and the first stands. A vote by
+/// an AI, by someone not in the team or not given the power, or by a key
+/// tied to no identity, does not.
+fn counting(by: &[Option<&String>], answers: &[teams::Checked], vote: &str) -> Vec<bool> {
+    let mut counted = std::collections::HashSet::<&String>::new();
+    by.iter().map(|did| did.is_some_and(|did| answers.iter().any(|answer| answer.is_person(did) && answer.can(did, vote)) && counted.insert(did))).collect()
 }
 
 /// Test harness: every team network installed here, with whether it runs.
@@ -421,6 +433,26 @@ pub(crate) async fn team_networks_seen() -> Result<Vec<serde_json::Value>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vote_counts_once_for_each_person_the_team_lets_vote_and_never_for_an_ai() {
+        let vote = power("proofpoll", VOTE);
+        let member = |did: &str, kind: Option<teams::Kind>, can: &[&str]| teams::Member { did: did.into(), kind, can: can.iter().map(|part| power("proofpoll", part)).collect() };
+        let checked = |paused: Vec<String>, ended: bool| teams::Checked {
+            team: "t".into(),
+            generation: 1,
+            ended,
+            paused,
+            members: vec![member("sam", Some(teams::Kind::Person), &[VOTE]), member("ada", Some(teams::Kind::Person), &[CREATE]), member("bot", Some(teams::Kind::Ai), &[VOTE]), member("out", None, &[])],
+        };
+        let (sam, ada, bot, out) = ("sam".to_string(), "ada".to_string(), "bot".to_string(), "out".to_string());
+        // Sam votes, an AI given the power votes, Sam votes again from another key,
+        // someone without the power, someone outside the team, a key tied to nobody.
+        let by = [Some(&sam), Some(&bot), Some(&sam), Some(&ada), Some(&out), None];
+        assert_eq!(counting(&by, &[checked(Vec::new(), false)], &vote), [true, false, false, false, false, false]);
+        assert_eq!(counting(&by, &[checked(vec!["app:proofpoll:polls".into()], false)], &vote), [false; 6], "a paused tool counts nothing new");
+        assert_eq!(counting(&by, &[checked(Vec::new(), true)], &vote), [false; 6], "an ended team counts nothing");
+    }
 
     #[test]
     fn a_team_is_listed_with_what_the_person_may_do_in_it() {
