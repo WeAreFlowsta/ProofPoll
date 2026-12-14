@@ -11,7 +11,9 @@
 #   PROOFPOLL_TEST_CLIENT_ID=<its client id> scripts/build-test-binary.sh
 # Such an app is registered once with `SETUP=1 scripts/matrix-teams.sh`,
 # which prints its client id and stops. The run reads the id from
-# PROOFPOLL_TEST_CLIENT_ID, or from the default below.
+# PROOFPOLL_TEST_CLIENT_ID; the default below is the one registered for this
+# repo's own runs, so build with the same:
+#   PROOFPOLL_TEST_CLIENT_ID=flowsta_app_bc1f862b92899fff0e38bf1970568063e796b9cebcb4d124a9468960b7998d9c scripts/build-test-binary.sh
 # Usage: scripts/matrix-teams.sh [log dir]
 set -u
 cd "$(dirname "$0")/.."
@@ -20,7 +22,7 @@ VAULT_REPO="${VAULT_REPO:-$PP/../flowsta-vault}"
 LOGS="${1:-$HOME/.cache/proofpoll-matrix/teams-$(date -u +%m%d-%H%M)}"; mkdir -p "$LOGS"
 ORIGIN=https://ourtest.flowsta.com
 # The staging test app the team run is built as (a test value, never production's).
-CLIENT_ID="${PROOFPOLL_TEST_CLIENT_ID:-}"
+CLIENT_ID="${PROOFPOLL_TEST_CLIENT_ID:-flowsta_app_bc1f862b92899fff0e38bf1970568063e796b9cebcb4d124a9468960b7998d9c}"
 SETUP="${SETUP:-}"
 [ -n "$CLIENT_ID" ] || [ -n "$SETUP" ] || { echo "set PROOFPOLL_TEST_CLIENT_ID (the app this build was made as), or SETUP=1 to register one"; exit 1; }
 
