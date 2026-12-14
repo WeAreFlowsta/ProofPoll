@@ -380,6 +380,11 @@ pub fn run() {
             polls::delete_poll,
             polls::cast_vote,
             polls::get_poll_votes,
+            polls::team_list,
+            polls::team_polls,
+            polls::team_create_poll,
+            polls::team_vote,
+            polls::team_votes,
             // ── Community moderation (keep or adapt) ──────────────
             polls::flag_poll,
             polls::get_poll_flags,

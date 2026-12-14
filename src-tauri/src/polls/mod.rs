@@ -22,6 +22,7 @@ mod harness;
 #[cfg(feature = "harness")]
 mod harness_ops;
 mod private;
+mod team;
 mod types;
 
 pub use commands::*;
@@ -31,4 +32,5 @@ pub(crate) use harness::*;
 #[cfg(feature = "harness")]
 pub(crate) use harness_ops::harness_op;
 pub use private::*;
+pub use team::*;
 pub use types::*;

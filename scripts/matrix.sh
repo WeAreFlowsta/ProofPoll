@@ -18,7 +18,7 @@ VAULT_REPO="${VAULT_REPO:-$PP/../flowsta-vault}"
 LOGS="${1:-$HOME/.cache/proofpoll-matrix/run-$(date -u +%m%d-%H%M)}"; mkdir -p "$LOGS"
 LEGS="${LEGS:-fresh disconnect13 signin polls migration devices offline watch adopt short}"
 ORIGIN=https://ourtest.flowsta.com
-CLIENT_ID="$(grep -o 'VITE_FLOWSTA_CLIENT_ID=[^ \\]*' scripts/build-test-binary.sh | cut -d= -f2-)"
+CLIENT_ID="$(grep -o 'flowsta_app_[0-9a-f]\{64\}' scripts/build-test-binary.sh | head -1)"
 rc=0
 
 stop_all() {

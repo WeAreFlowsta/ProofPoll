@@ -418,3 +418,85 @@ export async function publishDraft(draftActionHash: string): Promise<string> {
 export async function deleteDraft(draftActionHash: string): Promise<string> {
   return backedUp(invoke<string>("delete_draft", { draftActionHash }));
 }
+
+// ── A team's polls ────────────────────────────────────────────────────
+//
+// People make a team in Flowsta Vault and add this app to it. Each team
+// has its own network of this app, and the person's Vault says who in it
+// may create a poll and who may vote (src-tauri/src/polls/team.rs).
+
+export interface TeamItem {
+  team: string;
+  title: string;
+  ended: boolean;
+  /** The person's roles, in the team's own words. */
+  roles: string[];
+  can_create: boolean;
+  can_vote: boolean;
+}
+
+export interface TeamPoll {
+  hash: string;
+  poll: Poll;
+  author: string;
+  author_identity: string;
+}
+
+export interface TeamVote {
+  hash: string;
+  option_index: number;
+  voter: string;
+  voter_identity: string;
+}
+
+/** The person's teams that use this app. The first time, the Vault asks them. */
+export async function teamList(): Promise<TeamItem[]> {
+  return invoke<TeamItem[]>("team_list");
+}
+
+export async function teamPolls(
+  team: string,
+): Promise<{ polls: TeamPoll[]; set_aside: number }> {
+  return invoke("team_polls", { team });
+}
+
+export async function teamCreatePoll(
+  team: string,
+  title: string,
+  description: string,
+  options: string[],
+  closesAt: number | null,
+): Promise<string> {
+  return invoke<string>("team_create_poll", {
+    team,
+    title,
+    description,
+    options,
+    closesAt,
+  });
+}
+
+export async function teamVote(
+  team: string,
+  poll: string,
+  optionIndex: number,
+): Promise<string> {
+  return invoke<string>("team_vote", { team, poll, optionIndex });
+}
+
+export async function teamVotes(
+  team: string,
+  poll: string,
+): Promise<{ votes: TeamVote[]; set_aside: number }> {
+  return invoke("team_votes", { team, poll });
+}
+
+/** How many votes each option has, from the votes that count. */
+export function tally(options: string[], votes: TeamVote[]): number[] {
+  const counts = options.map(() => 0);
+  for (const vote of votes) {
+    if (vote.option_index >= 0 && vote.option_index < counts.length)
+      counts[vote.option_index] += 1;
+  }
+  return counts;
+}

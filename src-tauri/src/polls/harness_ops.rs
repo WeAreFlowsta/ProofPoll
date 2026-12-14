@@ -38,6 +38,18 @@ pub(crate) async fn harness_op(app: &tauri::AppHandle, body: &Value) -> Option<R
             .await,
         ),
         "votes" => to_value(polls::get_poll_votes(state, s(body, "poll"), opt_s(body, "dna_version").unwrap_or_else(|| "1.5".into())).await),
+        // A team's polls. `unasked` writes without asking the Vault first,
+        // as another program holding the team's seed could.
+        "teams" => to_value(polls::team_list(state).await),
+        "team_polls" => to_value(polls::team_polls_in(state.inner(), &s(body, "team")).await),
+        "team_create_poll" => to_value(
+            polls::team_create_poll_in(state.inner(), &s(body, "team"), s(body, "title"), s(body, "description"), options(), closes_at, body.get("unasked").and_then(|v| v.as_bool()) != Some(true)).await,
+        ),
+        "team_vote" => to_value(
+            polls::team_vote_in(state.inner(), &s(body, "team"), &s(body, "poll"), body.get("option").and_then(|v| v.as_u64()).unwrap_or(0) as u32, body.get("unasked").and_then(|v| v.as_bool()) != Some(true)).await,
+        ),
+        "team_networks" => to_value(polls::team_networks_seen().await),
+        "team_votes" => to_value(polls::team_votes_in(state.inner(), &s(body, "team"), &s(body, "poll")).await),
         "save_draft" => to_value(
             polls::save_draft_poll(state, s(body, "title"), s(body, "description"), options(), closes_at, opt_s(body, "poll_type")).await,
         ),

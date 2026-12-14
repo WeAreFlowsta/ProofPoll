@@ -303,6 +303,23 @@ sibling install (a different agent key cannot open the ciphertext) and
 sharing with chosen people. A fork that needs either starts from the
 per-person network.
 
+## Team polls (this branch, unreleased)
+
+People make a team in Flowsta Vault 2.0 and add ProofPoll to it. The team's agreement says who creates polls and who votes. The team's polls then live on a network only its members can join.
+
+How it works, in the order the code does it (`src-tauri/src/polls/team.rs`, the page is `src/routes/teams/`):
+
+1. **The person's teams.** `team_list` asks the Vault for the teams that use this app and what the person may do in each (`flowsta_vault_client::teams::teams`). The first time, the Vault asks the person whether the app may see them.
+2. **One network per team.** `open` asks the Vault for the team's space (`teams::space`: a network seed every member's Vault makes the same) and installs the same bundle as the public polls under that seed (`flowsta-hc-lines` `install_team`). The person's identity link is written in that network too, so what they write counts for a person.
+3. **What others wrote is checked.** Anyone holding the seed can write to the network, and the network cannot read the team's history. So before a poll is shown or a vote counted, the app asks the person's own Vault whether its author is in the team and holds the power (`teams::check`). A poll from someone who may not create one is held and not shown; a vote counts once for each person who may vote.
+4. **When someone is removed** the team's space moves: the seed is new and the removed person's Vault is never given it. The app opens the new network and switches the earlier one off. The removed person's copy of the app is told of the team no more, and switches its network off.
+
+To register your fork for teams, say what it lets people do in a team in your app's settings at dev.flowsta.com: an id for your app, and a line for each power (here `polls:create` and `polls:vote`).
+
+`scripts/matrix-teams.sh` runs all of this between two test Vaults and two test instances.
+
+Not done on this branch: carrying a team's polls into the new network after a removal, and sealing poll text with the space's key.
+
 ## Community Flagging (v1.1)
 
 Polls can be flagged by signed-in users for: Spam, Misleading, Off Topic, or Inappropriate.

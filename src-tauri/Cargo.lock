@@ -1685,7 +1685,7 @@ dependencies = [
 [[package]]
 name = "flowsta-hc-lines"
 version = "0.1.0"
-source = "git+https://github.com/WeAreFlowsta/flowsta-hc-lines?rev=0b977e9ba10d752778224121ad749cf2598c456b#0b977e9ba10d752778224121ad749cf2598c456b"
+source = "git+https://github.com/WeAreFlowsta/flowsta-hc-lines?rev=2acbac93a4d702013dd3cf89b321d48ccb5953d7#2acbac93a4d702013dd3cf89b321d48ccb5953d7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1735,8 +1735,8 @@ dependencies = [
 
 [[package]]
 name = "flowsta-vault-client"
-version = "0.2.1"
-source = "git+https://github.com/WeAreFlowsta/flowsta-rust-sdk?rev=af07a4c13922f1256f2efd3a4cb36657cafae5cd#af07a4c13922f1256f2efd3a4cb36657cafae5cd"
+version = "0.2.2"
+source = "git+https://github.com/WeAreFlowsta/flowsta-rust-sdk?rev=2b9621a69047b6f2eff16b4d89c2ed5bb509a1a0#2b9621a69047b6f2eff16b4d89c2ed5bb509a1a0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

@@ -26,7 +26,7 @@ startvault; VP=$(vport); echo "vault $VP"
 PW="Repro-$(openssl rand -hex 6)!"
 A=$(curl -s -m 300 -X POST "http://127.0.0.1:$VP/dev/setup-identity" -H 'content-type: application/json' -H "origin: https://ourtest.flowsta.com" -d "{\"api_url\":\"https://auth-api-staging.flowsta.com\",\"password\":\"$PW\",\"email\":\"pp-repro-a-$(date +%s)@example.com\",\"display_name\":\"Identity A\"}" | python3 -c "import sys,json; print(json.load(sys.stdin).get('agent_pub_key'))")
 echo "A $A"; nap 20
-export PP_A=http://127.0.0.1:28801 VAULT="http://127.0.0.1:$VP" CLIENT_ID="$(grep -o 'VITE_FLOWSTA_CLIENT_ID=[^ \\]*' scripts/build-test-binary.sh | cut -d= -f2-)"
+export PP_A=http://127.0.0.1:28801 VAULT="http://127.0.0.1:$VP" CLIENT_ID="$(grep -o 'flowsta_app_[0-9a-f]\{64\}' scripts/build-test-binary.sh | head -1)"
 startpp "$VP" 1
 node scripts/pp-matrix.mjs --leg=fresh > "$G/leg-fresh.log" 2>&1; tail -1 "$G/leg-fresh.log"
 node scripts/pp-matrix.mjs --leg=signin > "$G/leg-signin.log" 2>&1; tail -1 "$G/leg-signin.log"

@@ -624,6 +624,15 @@ export default component$(() => {
                   Drafts
                 </Link>
               )}
+              {linked.value && (
+                <Link
+                  href="/teams/"
+                  data-testid="nav-teams"
+                  class={`text-sm ${isActive("/teams/") ? "text-indigo-400 font-medium" : "text-gray-400 hover:text-gray-200"}`}
+                >
+                  Teams
+                </Link>
+              )}
               <Link
                 href="/identity/"
                 data-testid="nav-settings"

@@ -511,6 +511,7 @@ impl PpLines {
         }
         let (app_port, client, client_v1_4) =
             crate::dna::setup_app_interface_07(process.admin_port, &lair_client_07).await.map_err(|e| format!("App interface setup (0.7) failed: {}", e))?;
+        crate::polls::remember_line_07(process.admin_port, app_port, lair_client_07.clone(), agent_07.clone(), self.resource_dir.clone());
         let mut out = self.out.lock().await;
         out.agent_07 = Some(agent_07);
         out.clients_07 = Some((client, client_v1_4));

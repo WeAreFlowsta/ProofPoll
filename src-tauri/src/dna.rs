@@ -808,6 +808,77 @@ async fn admin_07(admin_port: u16) -> Result<flowsta_hc_lines::AdminClient, Stri
         .map_err(|e| format!("Failed to connect to the 0.7 admin WebSocket: {}", e))
 }
 
+/// A team's network of this app for one generation of the team's space:
+/// the active bundle installed under the space's own network seed (or
+/// enabled when it is already there), and connected. Only someone whose
+/// Vault gave them the seed can join it. Returns its installed id and its
+/// client.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_team_07(
+    admin_port: u16,
+    app_port: u16,
+    lair_client: &lair_keystore_api_07::LairClient,
+    resource_dir: &Path,
+    agent_key: &[u8],
+    team: &str,
+    generation: u32,
+    network_seed: &str,
+) -> Result<(String, crate::hc::AppClient), String> {
+    use holochain_client_07::{AdminWebsocket, AppStatusFilter, AppWebsocket, CellInfo, IssueAppAuthenticationTokenPayload, LairAgentSigner};
+    let bundle = resource_dir.join(HAPP_FILE_V1_5);
+    let app_id = admin_07(admin_port)
+        .await?
+        .install_team(&flowsta_hc_lines::team::TeamInstall { own_prefix: crate::names::INSTALLED_APP_PREFIX, team, generation, network_seed, bundle: &bundle, agent_key })
+        .await
+        .map_err(|e| format!("The team's network was not installed: {}", e))?;
+    let admin_ws = AdminWebsocket::connect(format!("localhost:{}", admin_port), Some(crate::conductor::node_origin()))
+        .await
+        .map_err(|e| format!("Failed to connect to the 0.7 admin WebSocket: {}", e))?;
+    let apps = admin_ws.list_apps(Some(AppStatusFilter::Enabled)).await.map_err(|e| format!("Failed to list apps (0.7): {}", e))?;
+    let app = apps.iter().find(|a| a.installed_app_id == app_id).ok_or("The team's network is installed and not running")?;
+    // Signed with the device's own key, as every other call (`setup_app_interface_07`).
+    let mut signer = LairAgentSigner::new(std::sync::Arc::new(lair_client.clone()));
+    for cells in app.cell_info.values() {
+        for cell in cells {
+            if let CellInfo::Provisioned(provisioned) = cell {
+                signer.add_credentials(provisioned.cell_id.clone(), provisioned.cell_id.agent_pubkey().clone());
+            }
+        }
+    }
+    let token = admin_ws
+        .issue_app_auth_token(IssueAppAuthenticationTokenPayload::for_installed_app_id(app_id.clone()).expiry_seconds(0).single_use(false))
+        .await
+        .map_err(|e| format!("Failed to issue the team network's auth token: {}", e))?;
+    let ws = AppWebsocket::connect(format!("localhost:{}", app_port), token.token, std::sync::Arc::new(signer), Some(crate::conductor::node_origin()))
+        .await
+        .map_err(|e| format!("Failed to connect to the team's network: {}", e))?;
+    let client = crate::hc::AppClient::V07(ws);
+    for attempt in 1..=READY_TRIES {
+        match cell_answer(&client.call_zome(crate::names::ROLE_NAME, crate::commands::POLLS_ZOME, IS_THE_CELL_RUNNING, vec![0xc0]).await) {
+            CellAnswer::Runs => break,
+            CellAnswer::NotYet if attempt < READY_TRIES => {
+                let _ = admin_ws.enable_app(app_id.clone()).await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+            other => {
+                log::warn!("a team's cell did not say it runs ({:?})", other);
+                break;
+            }
+        }
+    }
+    Ok((app_id, client))
+}
+
+/// Every team's network installed on the 0.7 line, each generation by itself.
+pub(crate) async fn team_networks_07(admin_port: u16) -> Result<Vec<flowsta_hc_lines::team::TeamNetwork>, String> {
+    admin_07(admin_port).await?.team_networks(crate::names::INSTALLED_APP_PREFIX).await.map_err(|e| e.to_string())
+}
+
+/// Switch a team's network off. What it holds stays on this device.
+pub(crate) async fn switch_team_off_07(admin_port: u16, app_id: &str) -> Result<(), String> {
+    admin_07(admin_port).await?.disable(app_id).await.map_err(|e| e.to_string())
+}
+
 /// Set a short restore aside: remove what was restored, which also takes
 /// this device off the network under the key. While it restores, a device
 /// announces itself as the key's agent, and the peers then follow it instead
