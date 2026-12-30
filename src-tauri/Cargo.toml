@@ -134,3 +134,8 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+# tauri-utils with one change: the app finds its own file on a Windows drive
+# the system does not list (vendor/README.md has the why).
+[patch.crates-io]
+tauri-utils = { path = "vendor/tauri-utils" }
